@@ -1,0 +1,25 @@
+# 本机私有 / 不该进仓库的东西
+# （git 的 .gitignore 不支持行尾注释，所以说明单独写一行）
+
+# 游戏遥测口令，公开仓库里别放
+passphrase.txt
+
+# 本地工具（arduino-cli，40+ MB）
+.tools/
+
+# Python 虚拟环境与打包产物
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+
+# 临时截图
+_t_sel.png
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

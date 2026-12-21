@@ -1,0 +1,192 @@
+{
+  "hz": 10.0,
+  "dwell_ms": 1800,
+  "pages": [
+    {
+      "name": "护盾",
+      "title": "护盾",
+      "big": "{shield}",
+      "unit": "%",
+      "l1": "船体{hull}% 推进{boost}%",
+      "l2": "起落架{gear}  心率{hr}",
+      "cond": "hull_lt",
+      "thr": 25.0,
+      "els": []
+    },
+    {
+      "name": "量子",
+      "title": "量子",
+      "big": "{qt_spool}",
+      "unit": "%",
+      "l1": "校准{qt_calib}% 充能{qt_spool}%",
+      "l2": "{qt_dest}",
+      "cond": "qt_any",
+      "thr": 0.0,
+      "els": []
+    },
+    {
+      "name": "系统",
+      "title": "系统",
+      "big": "{fps}",
+      "unit": "帧",
+      "l1": "帧率{fps} 延迟{ping}ms",
+      "l2": "心率{hr} 武器{wpn}",
+      "cond": "lag",
+      "thr": 120.0,
+      "els": []
+    },
+    {
+      "name": "飞行",
+      "title": "飞行",
+      "big": "{speed}",
+      "unit": "km/h",
+      "l1": "起落架{gear} 高度{alt_km}km",
+      "l2": "",
+      "cond": "",
+      "thr": 0.0,
+      "els": [
+        {
+          "t": "text",
+          "x": 0,
+          "y": 12,
+          "size": 12,
+          "s": "飞行"
+        },
+        {
+          "t": "big",
+          "x": 0,
+          "y": 31,
+          "size": 24,
+          "s": "{speed}km/h",
+          "w": 60,
+          "h": 8,
+          "v": "",
+          "label": "",
+          "max": 100
+        },
+        {
+          "t": "text",
+          "x": 0,
+          "y": 44,
+          "size": 12,
+          "s": "起落架{gear} 高度{alt_km}km"
+        },
+        {
+          "t": "bar",
+          "x": 1,
+          "y": 52,
+          "size": 12,
+          "s": "氢",
+          "w": 60,
+          "h": 8,
+          "v": "{h_fuel}",
+          "max": 100,
+          "label": ""
+        },
+        {
+          "t": "bar",
+          "x": 66,
+          "y": 52,
+          "size": 12,
+          "s": "量子",
+          "w": 60,
+          "h": 8,
+          "v": "{q_fuel}",
+          "max": 100,
+          "label": ""
+        }
+      ],
+      "els_bak": [
+        {
+          "t": "text",
+          "x": 0,
+          "y": 12,
+          "size": 12,
+          "s": "飞行"
+        },
+        {
+          "t": "big",
+          "x": 0,
+          "y": 31,
+          "size": 24,
+          "s": "{speed}km/h",
+          "w": 60,
+          "h": 8,
+          "v": "",
+          "label": "",
+          "max": 100
+        },
+        {
+          "t": "text",
+          "x": 0,
+          "y": 44,
+          "size": 12,
+          "s": "起落架{gear} 高度{alt_km}km"
+        },
+        {
+          "t": "bar",
+          "x": 1,
+          "y": 52,
+          "size": 12,
+          "s": "氢",
+          "w": 60,
+          "h": 8,
+          "v": "{h_fuel}",
+          "max": 100,
+          "label": ""
+        },
+        {
+          "t": "bar",
+          "x": 66,
+          "y": 52,
+          "size": 12,
+          "s": "量子",
+          "w": 60,
+          "h": 8,
+          "v": "{q_fuel}",
+          "max": 100,
+          "label": ""
+        }
+      ]
+    },
+    {
+      "name": "新页",
+      "title": "新页",
+      "big": "{speed}",
+      "unit": "km/h",
+      "l1": "{ship_name}{h_fuel}{h_fuel}{h_fuel}{q_fuel}{q_fuel}{q_fuel}{h_fuel}{q_fuel}{h_fuel}{q_fuel}{q_fuel}{q_fuel}{q_fuel}{h_fuel}{q_fuel}{q_fuel}{heading}{vspeed}{alt_km}{speed_ms}{speed}{alt}{speed}{speed}{speed}{vspeed}{transform}{gear}{radar_alt}{alt}{vspeed}{alt}{hull}{mode_spool}{ship_name}{ship_maker}{ship_name}{ship_maker}{boost_out}{doors_lock}",
+      "l2": "",
+      "cond": "",
+      "thr": 0.0,
+      "els": [
+        {
+          "t": "bar",
+          "x": 0,
+          "y": 44,
+          "size": 12,
+          "s": "氢燃料：{shield}",
+          "w": 60,
+          "h": 8,
+          "v": "{shield}",
+          "max": 100,
+          "label": ""
+        },
+        {
+          "t": "bar",
+          "x": 68,
+          "y": 44,
+          "size": 12,
+          "s": "",
+          "w": 60,
+          "h": 8,
+          "v": "{shield}",
+          "max": 100,
+          "label": ""
+        }
+      ]
+    }
+  ],
+  "passphrase": "maple-yarrow-avalon",
+  "addr": "127.0.0.1:2942",
+  "port": "COM3"
+}
