@@ -6,11 +6,11 @@
 
 不想折腾源码的话，直接下编译好的程序：
 
-1. 打开 [Releases](../../releases/latest)，下载 **`SC遥测上位机.exe`**；
+1. 打开 [Releases](../../releases/latest)，下载 **`SC-Telemetry-Desktop.exe`**；
 2. 把它放到**一个独立的空文件夹**里（下面几个文件要放同一个目录）；
-3. 同一页顺带下载 **`ui_config.json`**（预设界面：平板两页「航行 / 人物」、8 张卡片、12 个按钮）和 **`使用说明.txt`**，一起丢进那个文件夹；
+3. 同一页顺带下载 **`ui_config.json`**（预设界面：平板两页「航行 / 人物」、8 张卡片、12 个按钮）和 **`USAGE-zh.txt`**，一起丢进那个文件夹；
 4. 游戏里 `Options → Comms, FOIP, VR & Head Tracking → Game Telemetry Passphrase` 生成一串口令，复制出来存成同目录的 **`passphrase.txt`**（一行，别带别的字）；
-5. 双击 `SC遥测上位机.exe` 启动。第一次会被 SmartScreen 拦一下，点「更多信息 → 仍要运行」；
+5. 双击 `SC-Telemetry-Desktop.exe` 启动（想显示中文名可以自己改回 `SC遥测上位机.exe`）。第一次会被 SmartScreen 拦一下，点「更多信息 → 仍要运行」；
 6. 平板连同一个 WiFi，浏览器打开 `http://<这台电脑的局域网IP>:8021/lite`（窗口右上角会显示该地址，例如 `http://192.168.1.72:8021/lite`）。防火墙弹窗选「允许专用网络」。
 
 注意：
