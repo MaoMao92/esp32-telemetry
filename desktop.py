@@ -25,7 +25,7 @@ sys.path.insert(0, HERE)
 import studio  # noqa: E402  复用字段表 / 渲染 / 切页 / 串口 / 配置
 import bridge  # noqa: E402  gRPC 采集 + 回传动作（TriggerGameAction）
 import sc_actions  # noqa: E402  SDK 字段表里的官方动作 id（游戏没连上时的底表）
-import webserve  # noqa: E402  给 iPad / 手机浏览器看的座舱页（后台 HTTP）
+import webserve  # noqa: E402  给手机 / 平板浏览器看的座舱页（后台 HTTP）
 
 from PySide6.QtCore import Qt, QTimer, QSize, Signal  # noqa: E402
 from PySide6.QtGui import (QImage, QPainter, QFont, QColor, QPixmap, QIcon,  # noqa: E402
@@ -541,7 +541,7 @@ class App(QMainWindow):
         sa.setFrameShape(QFrame.NoFrame)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sa.setWidget(self._build_web())
-        self.tabs.addTab(sa, "网页端（iPad）")
+        self.tabs.addTab(sa, "移动端网页")
         self.tabs.currentChanged.connect(self.on_tab)
         return self.tabs
 
@@ -549,7 +549,7 @@ class App(QMainWindow):
         if i == 1:
             self.web_tab_refresh()
 
-    # ---------------- 网页端编排（原来只能在 iPad 的编辑页做）
+    # ---------------- 移动端网页编排
     def _build_web(self):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -1310,7 +1310,7 @@ class App(QMainWindow):
 
         self.btn_web = QPushButton("网页端")
         self.btn_web.setCheckable(True)
-        self.btn_web.setToolTip("给 iPad / 手机浏览器用的座舱页，点了会显示局域网地址")
+        self.btn_web.setToolTip("给手机 / 平板浏览器用的座舱页，点了会显示局域网地址")
         self.btn_web.toggled.connect(self.toggle_web)
         r2.addWidget(self.btn_web)
         self.lbl_web = QLabel("")
@@ -1792,7 +1792,7 @@ class App(QMainWindow):
             self.serial_on = False
             self.btn_serial.setText("下发到屏幕")
 
-    # ---------------- 网页端（iPad / 手机）
+    # ---------------- 移动端网页（手机 / 平板）
     #  注意：网页有自己的一套页（web.pages），和 ESP 屏幕那套 page 完全分开，
     #  锚点：ESP 页在「页面编排」页签、cfg["pages"]；网页页在「网页端」页签、cfg["web"]["pages"]。
     def web_conf(self):
@@ -1899,7 +1899,8 @@ class App(QMainWindow):
                                   self._web_meta)
             self.web_conf()
             ip = webserve.lan_ip()
-            self.lbl_web.setText("  iPad 打开 http://%s:%d/" % (ip, self.web_port))
+            self.lbl_web.setText("移动端 %s:%d/lite" % (ip, self.web_port))
+            self.lbl_web.setToolTip("http://%s:%d/lite" % (ip, self.web_port))
             self.btn_web.setText("关网页端")
             studio.CFG["web_port"] = self.web_port
             self.save_cfg()
@@ -2012,6 +2013,12 @@ class App(QMainWindow):
         def run():
             r = bridge.trigger_action(self.e_addr.text().strip() or "127.0.0.1:2942",
                                       self.e_pw.text(), name, hold_ms)
+            try:
+                # 游戏不给字段的动作（手电 / ATC / 扫描 Ping…）在本地记一笔开/关，
+                # 按钮就能一直显示「当前：开/关」，而不是点完又回到灰点
+                sc_actions.note_result(name, bool(r.get("ok")))
+            except Exception:      # noqa: BLE001
+                pass
             self._act_res = {"ok": 1 if r.get("ok") else 0, "pend": 0,
                              "n": name, "l": lab,
                              "msg": "%s：%s" % (lab, r.get("msg") or "?"),
@@ -2686,7 +2693,7 @@ class App(QMainWindow):
                 if (done and not mid) or (now_m - p["t"] > 30):
                     self._pend.pop(nm, None)
 
-        # ---- 网页端：每 0.3 秒做一份快照（iPad 那边 400ms 拉一次），顺手收它发来的指令
+        # ---- 网页端：每 0.3 秒做一份快照（移动端那边 450ms 拉一次），顺手收它发来的指令
         if self.tabs.currentIndex() == 1 and self._actions_at != self._web_tab_at:
             self._web_tab_at = self._actions_at
             nac = len(sc_actions.merge(self._actions.get("actions") or []))
@@ -2792,7 +2799,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mock", action="store_true", help="强制用演示数据启动")
     ap.add_argument("--live", action="store_true", help="启动就尝试连游戏")
-    ap.add_argument("--web", action="store_true", help="启动就把网页端也开起来（iPad 用）")
+    ap.add_argument("--web", action="store_true", help="启动就把网页端也开起来（手机 / 平板用）")
     a, _ = ap.parse_known_args()
 
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)

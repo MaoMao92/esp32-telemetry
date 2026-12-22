@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""网页端：给 iPad / 手机浏览器看的座舱页面（后台 HTTP 服务）
+"""网页端：给手机 / 平板浏览器看的座舱页面（后台 HTTP 服务）
 
 为什么要单独写一套：
-  iPad mini 1 是 iOS 9 的 Safari，没有 fetch / 没有 ES6 大半特性 / 没有 CSS grid，
+  老平板（iPad mini 1）是 iOS 9 的 Safari，没有 fetch / 没有 ES6 大半特性 / 没有 CSS grid，
   GES2953 那种直接嵌字体 + ES2020 的单页在它上面白屏。所以这里只做三件事：
     1. 吐一个纯 ES5 + 老 CSS（绝对定位）的静态页；
     2. 每 400ms 给一份 2KB 左右的 JSON（数据由桌面版在 GUI 线程里算好，这里只读）；
@@ -24,6 +24,10 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, parse_qs, urlparse
+
+import sc_actions                # 判「这个动作是开关还是一次性的」（sc_actions 不反向依赖，安全）
+
+LITE_VER = "9"   # 页面结构/样式版本：改了样式就把这个数加一，老页面会自动整页重载
 
 _RE_NUM = re.compile(r"^[-\d.,\s%]+$")
 _RE_NUM2 = re.compile(r"^[-\d.,\s]+\s*[A-Za-z%\/]+$")
@@ -133,7 +137,18 @@ class _Handler(BaseHTTPRequestHandler):
     # ---------------- 路由 ----------------
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html"):        # 根路径直接进座舱页，别再进老的整套页面
+            try:
+                self.send_response(302)
+                self.send_header("Location", "/lite")
+                self.send_header("Content-Length", "0")   # 必须给长度，否则老 Safari 会一直等
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                self.send_header("Pragma", "no-cache")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+        if path in ("/old", "/v2"):             # 老的整套网页（调参用）还留着，换个地址进
             return self._page()
         if path == "/api/state":
             fn = STATE.get("get")
@@ -142,6 +157,16 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception as e:                      # 页面永远不该因为后端咳嗽而白屏
                 st = {"ok": 0, "err": str(e)}
             return self._send(200, json.dumps(st, ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if path == "/api/lite":                 # 有 JS 的页面每 0.45 秒拿这份增量
+            st, mt = self._snap()
+            try:
+                vw = self._view(st, mt)
+            except Exception as e:               # noqa: BLE001
+                vw = {"sig": "!", "hd": {"dot": "#ff4649",
+                                         "conn": _e("渲染出错：%s" % e), "pg": ""},
+                      "cards": [], "btns": [], "msg": {"c": "act", "h": "", "s": 0}}
+            return self._send(200, json.dumps(vw, ensure_ascii=False),
                               "application/json; charset=utf-8")
         if path == "/api/frame":
             fn = STATE.get("frame")
@@ -244,52 +269,170 @@ class _Handler(BaseHTTPRequestHandler):
             return self._redirect("/lite")
         return self._redirect("/lite")
 
-    def _lite(self, query):
-        q = parse_qs(query)
-        edit = False        # 网页端不再有编辑：配置都在桌面程序里改
-        st, mt = self._snap()
+    def _view(self, st, mt):
+        """这一屏现在该显示什么：卡片 / 按钮 / 页头 / 回执条
+
+        服务端渲染（无 JS 的老浏览器）和 /api/lite（有 JS 的增量刷新）都从这里出，
+        两边的数字、颜色、措辞永远一致，不会出现「刷新一次变个样」。
+        """
         web = st.get("web") or {}
-        show = web.get("show") or []
-        btns = web.get("btns") or []
+        show = [k for k in (web.get("show") or []) if k][:8]
+        btns = [b for b in (web.get("btns") or []) if b.get("n")][:12]
         val = st.get("v") or {}
-        fld = mt.get("fld") or []
-        acts = mt.get("acts") or []
         name_of = {}
-        for it in fld:
+        for it in (mt.get("fld") or []):
             try:
                 name_of[it[0]] = it[1]
             except (IndexError, TypeError):
                 pass
-        # 动作 id -> 官方名字：按钮上永远显示「这个名字对应的真实动作」，
-        # 免得配置里存着旧名字、点下去却是另一个功能（名实不符）
+        # 动作 id -> 官方名字：按钮上永远显示「这个名字对应的真实动作」
         act_lab = {}
-        for a in acts:
+        for a in (mt.get("acts") or []):
             try:
                 act_lab[str(a.get("n") or "")] = str(a.get("l") or "")
             except AttributeError:
                 pass
 
-        ok = st.get("ok")
-        stale = st.get("stale")
-        age = st.get("age") or 0
+        ok, stale, age = st.get("ok"), st.get("stale"), st.get("age") or 0
         src = st.get("src") or ""
-        pg = st.get("pg") or {}
         actr = st.get("act") or {}
         demo = ("演示" in src) or ("等待" in src)
         dot = "#00eebc" if (ok and not stale and not demo) else ("#ffc95b" if ok or stale else "#ff4649")
         if ok and demo:
             conn = "%s · 灯不跟游戏走（%s）" % (src, st.get("srcmsg") or "没连上游戏")
         elif ok:
-            conn = "%s · %s ms%s" % (src or "数据", age, (" · %sHz" % st.get("hz")) if st.get("hz") else "")
+            conn = "%s · %s ms%s" % (src or "数据", age,
+                                     (" · %sHz" % st.get("hz")) if st.get("hz") else "")
         else:
             conn = "上位机没在出数（网页服务在）"
 
+        pgtxt = ""
+        try:
+            wi, wn = int(web.get("i") or 0), int(web.get("n") or 0)
+        except (TypeError, ValueError):
+            wi, wn = 0, 0
+        if wn:
+            pgtxt = "PAGE %d/%d · %s" % (wi + 1, wn, web.get("name") or "")
+            _wy = str(web.get("why") or "")
+            if _wy == "锁页":
+                pgtxt += " · 锁页"
+            elif _wy:
+                pgtxt += " · 自动：" + _why(_wy)
+
+        cards = []
+        for k in show:
+            s = str(val.get(k, "—"))
+            kname = name_of.get(k, k)
+            if k.startswith("ann_"):
+                cards.append({"c": "card lamp " + _ann_kind(s),
+                              "h": '<i class="lp"></i><div class="k">%s</div>'
+                                   '<div class="v">%s</div>' % (_e(kname), _e(s))})
+                continue
+            pc = _pct(kname, s)
+            if pc is not None:                      # 百分比字段：数字 + 方块拼接的分格进度条
+                lvl = " crit" if pc < 30 else (" low" if pc < 60 else "")
+                nseg = int(round(pc / 5.0))         # 20 格，每格 5%
+                if nseg < 0:
+                    nseg = 0
+                if nseg > 20:
+                    nseg = 20
+                if pc > 0 and nseg == 0:
+                    nseg = 1
+                seg = "".join(('<i class="f"></i>' if i < nseg else "<i></i>")
+                              for i in range(20))
+                cards.append({"c": "card pct" + lvl,
+                              "h": '<div class="k">%s</div><div class="v"><b>%d</b>'
+                                   '<span class="u">%%</span></div>'
+                                   '<div class="bar">%s</div>'
+                                   % (_e(kname), pc, seg)})
+                continue
+            num, unit = _num_unit(s)
+            if num is not None:
+                body = ('<b>%s</b><span class="u">%s</span>' % (_e(num), _e(unit))
+                        if unit else '<b>%s</b>' % _e(num))
+                cards.append({"c": "card num",
+                              "h": '<div class="k">%s</div><div class="v">%s</div>'
+                                   % (_e(kname), body)})
+            else:
+                cards.append({"c": "card",
+                              "h": '<div class="k">%s</div><div class="v t">%s</div>'
+                                   % (_e(kname), _e(s))})
+
+        bstate = st.get("bs") or {}
+        bbusy = st.get("bl") or {}
+        act_name = str(actr.get("n") or "")
+        try:
+            aage = time.time() - float(actr.get("at") or 0)
+        except (TypeError, ValueError):
+            aage = 9e9
+        # 刚按下这一条的有效期：成功 8 秒内（之后「✓ 已执行」自己收回去），失败 30 秒
+        act_fresh = bool(actr.get("msg")) and aage < (8 if actr.get("ok") else 30)
+        out_b = []
+        for bt in btns:
+            nm = str(bt.get("n") or "")
+            try:
+                led = int(bstate.get(nm, -1))
+            except (TypeError, ValueError):
+                led = -1
+            # 刚发出去这一条：失败一定标红；成功时只在「它是开关动作」时才点绿，
+            # 表情 / 扫描 / 呼叫这种单次动作不装作有开/关状态，只写「✓ 已执行」
+            done = False
+            if nm and nm == act_name and act_fresh:
+                if not actr.get("ok"):
+                    led = 2
+                elif led in (0, 1):
+                    done = True
+                elif not sc_actions.is_toggle(nm):
+                    done = True
+            if nm and bbusy.get(nm):
+                lcls, lt = "busy", "动作中…"
+            else:
+                lcls = "" if led < 0 else ("on" if led == 1 else ("off" if led == 0 else "err"))
+                if led == 1:
+                    lt = "当前：开"
+                elif led == 0:
+                    lt = "当前：关"
+                elif led == 2:
+                    lt = "没发出去"
+                elif done:
+                    lt = "✓ 已执行"
+                else:
+                    lt = "点按执行"
+            out_b.append({"n": nm, "l": lcls, "t": _e(lt),
+                          "p": str(act_lab.get(nm) or bt.get("l") or nm)})
+
+        amsg = str(actr.get("msg") or "")
+        aok = actr.get("ok")
+        show_msg = act_fresh
+        if show_msg:
+            mcls = "act ok" if aok else ("act e" if aage < 30 else "act w")
+            mh = _e(amsg)
+            if ("NAV" in amsg or "SCM" in amsg) and not aok:
+                mh += ' <a href="/lt?act=v_master_mode_set_nav">→ 先切到 NAV</a>'
+        else:
+            mcls, mh = "act", ""
+
+        return {"ver": LITE_VER, "sig": "%s|%d|%s|%s" % (LITE_VER, wi, "~".join(show), "~".join([b["n"] for b in out_b])),
+                "hd": {"dot": dot, "conn": _e(conn), "pg": _e(pgtxt)},
+                "cards": cards, "btns": out_b,
+                "msg": {"c": mcls, "h": mh, "s": 1 if show_msg else 0}}
+
+    def _lite(self, query):
+        st, mt = self._snap()
+        vw = self._view(st, mt)
+        # 浏览器一旦读到 <meta refresh> 就先排好定时器，脚本后面把元素删掉也拦不住它，
+        # 所以「有没有 JS」得让服务端知道：JS 第一次跑起来会带上 ?js=1 并种一个 cookie
+        _q = parse_qs(query or "")
+        jsy = bool(_q.get("js")) or "lite_js=1" in (self.headers.get("Cookie") or "")
         h = []
         h.append("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">")
         h.append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+        h.append("<meta name=\"lite-ver\" content=\"%s\">" % LITE_VER)
         h.append("<meta http-equiv=\"Cache-Control\" content=\"no-store, no-cache, must-revalidate, max-age=0\">")
-        if not edit:
-            h.append("<meta http-equiv=\"refresh\" content=\"1\">")   # 没有 JS 就靠它每秒重取一次
+        # 没有 JS 的老浏览器靠这条每秒重取一次；有 JS 的（iPad 的 Safari 也算）
+        # 第一次进来就跳到 ?js=1，之后靠脚本 0.45 秒原地刷新：不闪、不跳顶部
+        if not jsy:
+            h.append("<meta http-equiv=\"refresh\" content=\"1\">")   # 兜底用
         h.append("<title>SC COCKPIT 无脚本版</title><style>")
         h.append("""
 *{box-sizing:border-box}
@@ -315,18 +458,29 @@ html,body{margin:0;background:#050810;color:#b0cfe5;
   font-family:"DIN Alternate","Helvetica Neue",Helvetica,Arial,sans-serif}
 .card .v .u{font-size:.38em;font-weight:normal;color:#8ba0b5;letter-spacing:0;margin-left:4px}
 .card .v.t{color:#ffc95b;font-size:22px;letter-spacing:0}
-/* 百分比卡片：数字上移 + 一条进度条 */
+/* 只有单个数值的卡片：数字竖着摆在卡片正中 */
+.card.num .v{top:0;bottom:0;font-size:42px;letter-spacing:-1.5px;
+  display:-webkit-box;display:-webkit-flex;display:flex;
+  -webkit-box-align:center;-webkit-align-items:center;align-items:center;
+  -webkit-box-pack:center;-webkit-justify-content:center;justify-content:center;
+  padding-top:14px}
+.card.num .v .u{font-size:.4em;letter-spacing:0}
+/* 百分比卡片：数字在上，下面一条「小方块拼接」的分格进度条 */
 .card .bar{display:none}
-.card.pct .v{top:42px;bottom:auto;font-size:36px}
+.card.pct .v{top:50%;margin-top:-54px;bottom:auto;font-size:38px}
 .card.pct .v .u{font-size:.45em;margin-left:2px;color:#c8dbe8}
-.card.pct .bar{display:block;position:absolute;left:20px;right:20px;bottom:28px;height:11px;
-  border-radius:6px;background:#101923;border:1px solid #1b2836;box-sizing:border-box;
-  padding:2px;overflow:hidden}
-.card.pct .bar b{display:block;height:5px;border-radius:3px;
-  background-image:-webkit-linear-gradient(left,#00c9a3 0%,#42ffd6 100%);
-  background-image:linear-gradient(90deg,#00c9a3 0%,#42ffd6 100%)}
-.card.pct.low .bar b{background:#ffc95b;background-image:none}
-.card.pct.crit .bar b{background:#ff4649;background-image:none}
+.card.pct .bar{display:block;position:absolute;left:16px;right:16px;top:50%;margin-top:6px;
+  height:15px;overflow:hidden}
+.card.pct .bar i{display:block;float:left;width:5%;height:15px;box-sizing:border-box;
+  background:#131d28;border-right:3px solid #0a0f18}
+.card.pct .bar i.f{background:#00d3ab;
+  background-image:-webkit-linear-gradient(top,#42ffd6 0%,#00b492 100%);
+  background-image:linear-gradient(180deg,#42ffd6 0%,#00b492 100%)}
+.card.pct .bar i:last-child{border-right:0}
+.card.pct.low .bar i.f{background:#ffc95b;background-image:none;
+  box-shadow:0 0 8px rgba(255,201,91,.45)}
+.card.pct.crit .bar i.f{background:#ff4649;background-image:none;
+  box-shadow:0 0 8px rgba(255,70,73,.5)}
 .card.pct.low .v{color:#ffc95b}
 .card.pct.crit .v{color:#ff8b8e}
 /* 动作回执条（不弹框，贴在按钮下面） */
@@ -338,10 +492,10 @@ html,body{margin:0;background:#050810;color:#b0cfe5;
 .act a{color:#00eebc;text-decoration:none;border-bottom:1px solid #00eebc;white-space:nowrap}
 /* 告示牌卡片 = 一颗大灯（灯居中、字在灯下） */
 .card .lp{display:none}
-.card.lamp .lp{display:block;position:absolute;left:50%;top:26px;margin-left:-32px;
+.card.lamp .lp{display:block;position:absolute;left:50%;top:50%;margin-top:-50px;margin-left:-32px;
   width:64px;height:64px;border-radius:34px;background:#101822;border:2px solid #26343f;
   box-sizing:border-box}
-.card.lamp .v{left:0;right:0;bottom:9px;font-size:17px;letter-spacing:0}
+.card.lamp .v{left:0;right:0;top:50%;margin-top:18px;bottom:auto;font-size:17px;letter-spacing:0}
 .card.lamp.ok{border-color:#12544a}
 .card.lamp.ok .lp{background:#00eebc;border-color:#42ffd6;box-shadow:0 0 16px rgba(0,238,188,.8),
   inset 0 0 10px rgba(255,255,255,.45)}
@@ -426,90 +580,39 @@ a.row.on s{color:#00eebc}
   font-size:12px;background:#0d141e;border:1px solid #1b2a38;color:#9fb4c6;text-decoration:none}
 .pgc.on{background:#0c2422;border-color:#00eebc;color:#eaf6fb}
 """)
-        h.append("</style></head><body>")
-        # 页头右边：只显示网页自己现在哪一页、为什么切过来（网页页和 ESP 屏幕的页各管各的）
-        pgtxt = ""
-        wpg = {"i": web.get("i") or 0, "n": web.get("n") or 0,
-               "name": web.get("name") or "", "why": web.get("why") or ""}
-        if wpg.get("n"):
-            pgtxt = "PAGE %d/%d · %s" % (wpg["i"] + 1, wpg["n"], wpg["name"])
-            _wy = str(wpg.get("why") or "")
-            if _wy == "锁页":
-                pgtxt += " · 锁页"
-            elif _wy:
-                pgtxt += " · 自动：" + _why(_wy)
+        # 卡片高度跟着屏幕走：宽屏（平板/电脑）下把剩下的纵向空间平分给卡片，页面下方不留空
+        crows = max(1, (len(vw["cards"]) + 3) // 4)
+        brows = (len(vw["btns"]) + 3) // 4
+        _calc = "(100vh - 118px - %dpx) / %d - 8px" % (brows * 66, crows)
+        h.append("</style>")        # 先关掉上面那段大样式，再单独来一段按屏高算的
+        h.append("<style>@media (min-width:700px){.card{height:-webkit-calc(%s);"
+                 "height:calc(%s)}}</style>" % (_calc, _calc))
+        h.append("</head><body>")
+        # 页头右边：只显示网页自己现在哪一页、为什么切过来（和 ESP 屏幕那套各管各的）
         h.append('<div class="hd"><b><i>◤</i> SC COCKPIT · 无脚本版</b>'
-                 '<div class="st"><em style="background:%s"></em>%s</div>'
-                 '<div class="pg">%s</div></div>' % (dot, _e(conn), _e(pgtxt)))
+                 '<div class="st"><em id="dot" style="background:%s"></em>'
+                 '<span id="conn">%s</span></div>'
+                 '<div class="pg" id="pg">%s</div></div>'
+                 % (vw["hd"]["dot"], vw["hd"]["conn"], vw["hd"]["pg"]))
         h.append('<div class="wrap">')
-        if not edit:
-            for k in show[:8]:
-                v = val.get(k, "—")
-                s = str(v)
-                kname = name_of.get(k, k)
-                if k.startswith("ann_"):
-                    h.append('<div class="card lamp %s"><i class="lp"></i>'
-                             '<div class="k">%s</div><div class="v">%s</div></div>'
-                             % (_ann_kind(s), _e(kname), _e(s)))
-                    continue
-                pc = _pct(kname, s)
-                if pc is not None:                      # 百分比字段：数字 + 进度条
-                    lvl = " crit" if pc < 30 else (" low" if pc < 60 else "")
-                    h.append('<div class="card pct%s"><div class="k">%s</div>'
-                             '<div class="v"><b>%d</b><span class="u">%%</span></div>'
-                             '<div class="bar"><b style="width:%d%%"></b></div></div>'
-                             % (lvl, _e(kname), pc, pc))
-                    continue
-                num, unit = _num_unit(s)
-                if num is not None:
-                    body = ('<b>%s</b><span class="u">%s</span>' % (_e(num), _e(unit))
-                            if unit else '<b>%s</b>' % _e(num))
-                    cls = "v"
-                else:
-                    body = _e(s)
-                    cls = "v t"
-                h.append('<div class="card"><div class="k">%s</div><div class="%s">%s</div></div>'
-                         % (_e(name_of.get(k, k)), cls, body))
-            h.append('<div class="clr"></div>')
-            bs = st.get("bs") or {}
-            bl = st.get("bl") or {}
-            for bt in btns[:12]:
-                nm = bt.get("n") or ""
-                try:
-                    led = int(bs.get(nm, -1))
-                except (TypeError, ValueError):
-                    led = -1
-                if nm and nm == (actr.get("n") or "") and actr.get("msg"):
-                    led = 2 if not actr.get("ok") else (led if led in (0, 1) else 1)
-                if nm and bl.get(nm):
-                    lcls, lt = " busy", "动作中…"
-                else:
-                    lcls = "" if led < 0 else (" on" if led == 1 else (" off" if led == 0 else " err"))
-                    lt = ("当前：开" if led == 1 else ("当前：关" if led == 0 else
-                          ("没发出去" if led == 2 else "点按执行")))
-                h.append('<a class="btn" href="/lt?act=%s"><i class="%s"></i><span>%s</span><small>%s</small></a>'
-                         % (quote(nm), lcls.strip(),
-                            _e(act_lab.get(nm) or bt.get("l") or nm), lt))
-            h.append('<div class="clr"></div>')
-            amsg = str(actr.get("msg") or "")
-            aok = actr.get("ok")
-            try:
-                aage = time.time() - float(actr.get("at") or 0)
-            except (TypeError, ValueError):
-                aage = 9e9
-            show_act = bool(amsg) and aage < (8 if aok else 30)
-            if show_act:
-                cls = "ok" if aok else ("e" if aage < 30 else "w")
-                hint = ""
-                if ("NAV" in amsg or "SCM" in amsg) and not aok:
-                    hint = ' <a href="/lt?act=v_master_mode_set_nav">→ 先切到 NAV</a>'
-                h.append('<div class="act %s">%s%s</div>' % (cls, _e(amsg), hint))
-            h.append('<div class="pad"></div></div>')
-            h.append('<div class="ft">%s</div>' % _e(
-                "点按钮下发到游戏，结果显示在按钮上方" if btns else
-                "还没配按钮：到电脑上「网页端（iPad）」页签里勾动作"))
-        # 编辑功能已全部搬到桌面版：网页只做「看」和「按」，不再改配置
-
+        for i, c in enumerate(vw["cards"]):
+            h.append('<div class="%s" id="c%d">%s</div>' % (c["c"], i, c["h"]))
+        h.append('<div class="clr"></div>')
+        nbtn = len(vw["btns"])
+        for i, b in enumerate(vw["btns"]):
+            h.append('<a class="btn" href="/lt?act=%s"><i class="%s" id="l%d"></i>'
+                     '<span>%s</span><small id="t%d">%s</small></a>'
+                     % (quote(b["n"]), b["l"], i, _e(b["p"]), i, b["t"]))
+        h.append('<div class="clr"></div>')
+        if vw["msg"]["s"]:
+            h.append('<div class="%s" id="msg">%s</div>' % (vw["msg"]["c"], vw["msg"]["h"]))
+        else:
+            h.append('<div class="act" id="msg" style="display:none"></div>')
+        h.append('<div class="pad"></div></div>')
+        h.append('<div class="ft">%s</div>' % _e(
+            "点按钮下发到游戏，结果显示在按钮上方" if nbtn else
+            "还没配按钮：到电脑上「移动端网页」页签里勾动作"))
+        h.append(_LIVE_JS)              # 有 JS 就地刷；没有就靠上面的 meta 每秒重取
         h.append("</body></html>")
         return self._send(200, "".join(h), "text/html; charset=utf-8")
 
@@ -581,6 +684,75 @@ def _lab_short(s):
                 " 开/关（倒置）", "（倒置）", " 切换"):
         s = s.replace(suf, "")
     return s
+
+
+# 就地刷新脚本：只用 ES5 + XMLHttpRequest（老 iPad 的 iOS 9 Safari 也跑得动）
+# 第一步：把自己带进 ?js=1（顺手种 cookie），让服务端别再吐 <meta refresh>
+#         —— 否则浏览器一读到 refresh 就排好定时器，脚本删元素拦不住，页面照样整页重载；
+# 第二步：每 0.45 秒拉 /api/lite 原地改 DOM：
+#         卡片数字 / 百分比进度条 / 告示灯颜色 / 按钮状态灯 / 页头第几页 / 动作回执条。
+# 脚本完全不跑（老浏览器、禁 JS）时，meta refresh 继续兜底，页面照样每秒换一次。
+_LIVE_JS = """<script>
+(function(){
+var i,meta=null,pv='',ms=document.getElementsByTagName('meta');
+for(i=0;i<ms.length;i++){
+  var he=ms[i].getAttribute('http-equiv'),nm=ms[i].getAttribute('name');
+  if(he&&he.toLowerCase()=='refresh'){meta=ms[i];}
+  if(nm=='lite-ver'){pv=ms[i].getAttribute('content')||'';}
+}
+var sig=null,bad=0;
+if(meta){
+  try{document.cookie='lite_js=1;path=/;max-age=86400';}catch(e){}
+  location.replace(location.pathname+'?js=1');
+  return;
+}
+function el(id){return document.getElementById(id);}
+function tick(){
+  var x;
+  try{
+    x=new XMLHttpRequest();
+    x.open('GET','/api/lite?_='+(new Date()).getTime(),true);
+  }catch(e){setTimeout(tick,2000);return;}
+  x.onreadystatechange=function(){
+    if(x.readyState!=4){return;}
+    if(x.status!=200){bad++;setTimeout(tick,bad>3?2000:800);return;}
+    bad=0;okx=1;
+    var d=null;
+    try{d=JSON.parse(x.responseText);}catch(e){d=null;}
+    if(!d){bad++;setTimeout(tick,bad>3?2000:800);return;}
+    if(pv&&d.ver&&d.ver!==pv){location.reload();return;}
+    if(sig===null){sig=d.sig;}
+    else if(sig!==d.sig){location.reload();return;}
+    var c=d.cards||[],k,e2;
+    for(k=0;k<c.length;k++){
+      e2=el('c'+k);
+      if(e2){e2.className=c[k].c;e2.innerHTML=c[k].h;}
+    }
+    var b=d.btns||[];
+    for(k=0;k<b.length;k++){
+      e2=el('l'+k);if(e2){e2.className=b[k].l;}
+      e2=el('t'+k);if(e2){e2.innerHTML=b[k].t;}
+    }
+    e2=el('dot');if(e2){e2.style.background=d.hd.dot;}
+    e2=el('conn');if(e2){e2.innerHTML=d.hd.conn;}
+    e2=el('pg');if(e2){e2.innerHTML=d.hd.pg;}
+    e2=el('msg');
+    if(e2){
+      e2.className=d.msg.c;e2.innerHTML=d.msg.h;
+      e2.style.display=d.msg.s?'block':'none';
+    }
+    setTimeout(tick,450);
+  };
+  x.send(null);
+}
+var okx=0;
+setTimeout(function(){
+  if(!okx){var m=document.createElement('meta');m.setAttribute('http-equiv','refresh');
+    m.setAttribute('content','2');document.getElementsByTagName('head')[0].appendChild(m);}
+},6000);
+tick();
+})();
+</script>"""
 
 
 def _render(html):

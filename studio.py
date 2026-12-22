@@ -265,6 +265,7 @@ FIELDS = [
     ("ifcs_prox_land",  "着陆辅助",     "飞行辅助", lambda d: d.get("ifcs_prox_land") or "--"),
     ("ifcs_stab",       "稳定性",       "飞行辅助", lambda d: d.get("ifcs_stab") or "--"),
     ("ifcs_core",       "驾驶核心 IFCS",    "飞行辅助", lambda d: d.get("ifcs_core") or "--"),
+    ("ifcs_command",    "舵面控制",     "飞行辅助", lambda d: d.get("ifcs_command") or "--"),
     ("ifcs_wind",       "风补偿",       "飞行辅助", lambda d: d.get("ifcs_wind") or "--"),
     ("gsafe_boost",     "推进破 G 安全", "飞行辅助", lambda d: _yn(d.get("gsafe_boost"))),
     ("hud_scm",         "SCM 模式 HUD", "飞行辅助", lambda d: _yn(d.get("hud_scm"))),

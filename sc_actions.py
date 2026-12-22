@@ -323,18 +323,17 @@ STATE = {
     "v_weapon_pip_combination_type_toggle": ("wpn_single_pip", 0),
     "v_ifcs_command_on": ("ifcs_command", 0),
     "v_ifcs_command_off": ("ifcs_command", 0),
-    "v_ifcs_speed_limiter_up": ("ifcs_limit", 0),
-    "v_ifcs_speed_limiter_down": ("ifcs_limit", 0),
     "v_ifcs_throttle_set_normal": ("ifcs_cruise", 0),
     "v_ifcs_throttle_set_sticky": ("ifcs_cruise", 0),
-    "v_ifcs_reset_gmeter_max": ("g_max", 0),
+    # 注意：v_ifcs_speed_limiter_up/down、v_ifcs_reset_gmeter_max 是「按一下就结束」的
+    # 单次动作（限速加减、清 G 表峰值），不给灯，故意不列在 STATE 里。
     "v_power_set_on": ("power_on", 0),
     "v_power_set_off": ("power_on", 0),
     # 操纵模式（actor.state.operator_mode）：命中才算开
     "v_set_flight_mode": ("operator", 0, "飞行"),
     "v_set_guns_mode": ("operator", 0, "战斗"),
     "v_set_scan_mode": ("operator", 0, "扫描"),
-    "v_scanning_trigger_scan": ("operator", 0, "扫描"),
+    # v_scanning_trigger_scan（发起扫描）也是一次性动作，状态灯交给“已执行”而不是开关
     "v_set_mining_mode": ("operator", 0, "采矿"),
     "v_set_salvage_mode": ("operator", 0, "打捞"),
     "v_set_refuel_mode": ("operator", 0, "加油"),
@@ -345,6 +344,75 @@ STATE = {
     "v_operator_mode_cycle_forward": ("operator", 0),
     "v_operator_mode_cycle_back": ("operator", 0),
 }
+
+# ---- 哪些动作是「开/关」、哪些是「按一下就结束」——按官方 SDK 核对过
+#
+# 依据：starcitizen-sdk-sc-5.0.4/crates/sc-field-catalog/fields.toml
+#   文件开头写得很清楚：`access` 只有「某个字段被游戏动作镜像」时才是 Toggle，
+#   其余一律 ReadOnly。里面 26 条 `access = { Toggle = "v_xxx" }` 就是官方认定的开关动作，
+#   这 26 条在我们 STATE 里全部都有真实字段可读（下面 SDK_TOGGLES 只做核对用）。
+#   官方没有给字段的动作里，按引擎命名和游戏里的实际行为只有这 8 条是真正的两态开关，
+#   其余 75 条（表情、扫描、呼叫、对接请求、背包、星图、擦面罩、弹射、采矿消耗品、
+#   打捞聚焦、牵引、VR 居中…）都是单次执行，没有「开/关」可言。
+SDK_TOGGLES = frozenset((
+    "v_lights", "v_light_amplification_toggle",
+    "v_power_toggle", "v_power_toggle_thrusters", "v_power_toggle_weapons",
+    "v_power_toggle_shields",
+    "v_toggle_landing_system", "v_vtol_toggle",
+    "v_toggle_all_doors", "v_toggle_all_doorlocks",
+    "v_ifcs_toggle_esp", "v_ifcs_toggle_gforce_safety", "v_ifcs_throttle_swap_mode",
+    "v_ifcs_speed_limiter_toggle", "v_ifcs_proximity_assist_toggle",
+    "v_ifcs_stability_toggle", "v_ifcs_core_toggle", "v_ifcs_wind_compensation_toggle",
+    "v_ifcs_command_toggle", "v_ifcs_gravity_compensation_toggle",
+    "v_weapon_staggered_fire_toggle",
+    "v_weapon_pip_prec_line_toggle", "v_weapon_pip_combination_type_toggle",
+    "v_weapon_pip_toggle_lead_lag", "v_weapon_pip_fade_toggle", "v_weapon_ui_scale_toggle",
+))
+
+# 官方没字段、但确实是「开/关」两态的动作：只有这 8 条值得在本地记状态
+_TOGGLE_NOFIELD = {
+    "toggle_flashlight": 1,          # 手电
+    "toggleEquipHelmet": 1,          # 戴/摘头盔
+    "headtrack_enabled": 1,          # 头部追踪 开/关
+    "hmd_toggle": 1,                 # VR 开/关
+    "hmd_theater_mode_toggle": 1,    # VR 影院模式
+    "v_toggle_all_portlocks": 1,     # 舱口锁 开/关
+    "v_lock_all_ports": 1,           # 全锁舱口（只能置「开」）
+    "v_unlock_all_ports": 1,         # 全解锁舱口（只能置「关」）
+}
+_FORCE_ON = {"v_lock_all_ports"}
+_FORCE_OFF = {"v_unlock_all_ports"}
+_SHADOW = {}
+
+_ON_SUF = ("_on", "_open", "_deploy", "_locked")
+_OFF_SUF = ("_off", "_close", "_retract", "_unlocked")
+
+
+def shadow_get(name):
+    return int(_SHADOW.get(str(name or ""), -1))
+
+
+def is_toggle(name):
+    """这个动作有没有「开/关」两态可讲（有真实字段的、或上面那 8 条无字段开关）"""
+    n = str(name or "")
+    return n in STATE or n in SDK_TOGGLES or n in _TOGGLE_NOFIELD
+
+
+def note_result(name, ok=True):
+    """动作执行完之后记下「现在应该是开还是关」；一次性的动作不记"""
+    n = str(name or "")
+    if not n or not ok or n in STATE or n not in _TOGGLE_NOFIELD:
+        return -1
+    cur = _SHADOW.get(n, -1)
+    if n in _FORCE_ON or n.endswith(_ON_SUF) or n in ("v_lock_all_doors",):
+        v = 1
+    elif n in _FORCE_OFF or n.endswith(_OFF_SUF) or n in ("v_unlock_all_doors",):
+        v = 0
+    else:
+        v = 0 if cur == 1 else 1      # 不知道或关着 → 按开了算；开着 → 按关了算
+    _SHADOW[n] = v
+    return v
+
 
 _ON = {"是", "开", "已开", "打开", "放下", "已放下", "展开", "已展开", "部署", "已部署",
        "锁", "已锁", "锁定", "启用", "就绪"}
@@ -370,8 +438,11 @@ _BUSY_WORDS = ("展开中", "收起中", "部署中", "收回中", "过渡", "�
 def state_of_x(name, vals):
     """返回 (灯, 是否在动作中)：1=开(绿) 0=关(黄) -1=不知道(不亮)，第二项 1 表示机械正在动"""
     ent = STATE.get(str(name or ""))
-    if not ent or not isinstance(vals, dict):
+    if not isinstance(vals, dict):
         return -1, 0
+    if not ent:
+        n = str(name or "")
+        return (shadow_get(n) if is_toggle(n) else -1), 0
     field = ent[0]
     s = _norm(vals.get(field))
     busy = 1 if (s and (("中" in s and s not in _ON and s not in _OFF)
@@ -395,7 +466,19 @@ def want_of(name, vals=None):
 
 
 def state_of(name, vals):
-    """1=开(绿) 0=关(黄) -1=不知道(不亮)"""
+    """1=开(绿) 0=关(黄) -1=不知道(不亮，一次性动作永远走这条)
+
+    先看遥测字段；字段没有、或者这一帧拿不到值，就退回本地记下的那笔
+    （只有手电这类真开关动作才记，表情那种按一下就结束的不记）。
+    """
+    v = _state_field(name, vals)
+    if v >= 0:
+        return v
+    n = str(name or "")
+    return shadow_get(n) if is_toggle(n) else -1
+
+
+def _state_field(name, vals):
     ent = STATE.get(str(name or ""))
     if not ent or not isinstance(vals, dict):
         return -1
@@ -408,14 +491,14 @@ def state_of(name, vals):
             return -1
         v = 1 if s == expect else 0
         return (1 - v) if inv else v
-    if field in ("power_on", "g_max", "ifcs_limit"):   # 数值型：不冒充布尔
-        if field == "power_on":
+    if field in ("power_on", "g_max"):   # 数值型：不冒充布尔
+        if field == "power_on":      # 这里存的是「通电系统数」，形如 8/9：只要有一个通着就是开
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                v = 1 if int(raw) >= 9 else 0
+                v = 1 if int(raw) >= 1 else 0
                 return (1 - v) if inv else v
             if "/" in s:
                 a, _, b = s.partition("/")
-                v = 1 if a.strip() == b.strip() and a.strip() not in ("", "0") else 0
+                v = 1 if a.strip() not in ("", "0") else 0
                 return (1 - v) if inv else v
         return -1
     if s in _ON:

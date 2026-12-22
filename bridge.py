@@ -117,6 +117,7 @@ def _blank():
         # 飞行辅助
         ifcs_coupled="", ifcs_esp="", ifcs_gcomp="", ifcs_gsafe="", ifcs_cruise="",
         ifcs_limit="", ifcs_prox="", ifcs_prox_land="", ifcs_stab="", ifcs_core="",
+    ifcs_command="",
         ifcs_wind="", gsafe_boost=False, hud_scm=False, hud_nav=False,
         hud_labels=False, course_pred=False, light_amp=False, turret_amp=False,
         # 量子
@@ -318,6 +319,7 @@ def extract(resp):
                                ("ifcs_prox", "ifcs_proximity_assist"),
                                ("ifcs_prox_land", "ifcs_proximity_assist_landing"),
                                ("ifcs_stab", "ifcs_stability"), ("ifcs_core", "ifcs_core"),
+                               ("ifcs_command", "ifcs_command_behaviour"),
                                ("ifcs_wind", "ifcs_wind_compensation")):
                 if _hasf(s, field):
                     d[key] = _avail(getattr(s, field))
@@ -638,7 +640,7 @@ def mock_worker():
             # 飞行辅助
             ifcs_coupled="开", ifcs_esp="开", ifcs_gcomp="开", ifcs_gsafe="关",
             ifcs_cruise="无", ifcs_limit="关", ifcs_prox="无", ifcs_prox_land="无",
-            ifcs_stab="开", ifcs_core="无", ifcs_wind="开", gsafe_boost=False,
+            ifcs_stab="开", ifcs_core="无", ifcs_command="开", ifcs_wind="开", gsafe_boost=False,
             hud_scm=False, hud_nav=True, hud_labels=True, course_pred=False,
             light_amp=False, turret_amp=False,
             # 量子
