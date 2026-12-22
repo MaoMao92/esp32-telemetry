@@ -124,6 +124,8 @@ def _blank():
         # 武器
         wpn_ready=0, wpn_total=0, wpn_power=0, wpn_name="", wpn_preset="",
         wpn_preset_no=0, cm_decoy=0, cm_noise=0, gimbal=False, lag_pip=False,
+         wpn_stagger=False, wpn_prec=False, wpn_single_pip=False, wpn_pip_fade=False,
+         wpn_magnified=False,
         # 生命
         hp=0.0, oxygen=0.0, hunger=0.0, thirst=0.0, body_temp=0.0,
         hr=0.0, pressure=0.0, gravity=0.0, intox=0,
@@ -357,6 +359,14 @@ def extract(resp):
         if _hasf(w, "settings"):
             d["gimbal"] = bool(w.settings.gimbals_locked)
             d["lag_pip"] = bool(w.settings.use_lag_pips)
+            st2 = w.settings
+            for key, src in (("wpn_stagger", "staggered_fire"),
+                             ("wpn_prec", "precision_lines"),
+                             ("wpn_single_pip", "use_single_pips"),
+                             ("wpn_pip_fade", "use_fading_pips"),
+                             ("wpn_magnified", "magnified_ui")):
+                if _hasf(st2, src):
+                    d[key] = bool(getattr(st2, src))
 
     # ---------------- 角色
     if _hasf(resp, "actor"):
@@ -474,6 +484,86 @@ class State:
 
 STATE = State()
 MODE = "live"
+
+
+# ------------------------------------------------------------------ 回传操作
+# 官方 api.proto：
+#   rpc ListTriggerableActions(ListTriggerableActionsRequest) returns (ListTriggerableActionsResponse)
+#   rpc TriggerGameAction(TriggerGameActionRequest{action_name, hold_ms}) returns (TriggerGameActionResponse{status, message})
+# 动作名是游戏引擎里的稳定 id，不能瞎猜，所以先 ListTriggerableActions 问一遍再用。
+ACTION_STATUS = {
+    0: "未指定", 1: "OK", 2: "未知动作", 3: "映射未激活", 4: "触发太频繁",
+    5: "失败", 6: "该动作不支持长按", 7: "游戏当前屏蔽（过场/菜单/昏迷）",
+}
+
+
+def _md(passphrase):
+    return (("authorization", "Bearer %s" % passphrase),)
+
+
+def friendly(msg):
+    """把 gRPC 的英文错误换成看得懂的中文"""
+    m = str(msg or "")
+    if "UNAVAILABLE" in m and ("Connection refused" in m or "all addresses" in m):
+        return "连不上游戏：127.0.0.1:2942 没人监听 —— 游戏没开，或者没开遥测"
+    if "UNAUTHENTICATED" in m:
+        return "口令不对：去游戏 通讯(Comms) 设置里看口令，和电脑上填的要一模一样"
+    if "RESOURCE_EXHAUSTED" in m:
+        return "口令错太多次被限流了，等 1 秒再试"
+    if "UNKNOWN_ACTION" in m or "未知" in m:
+        return m + "（这艘船/当前状态没这个动作，用「重新拉动作清单」以游戏返回的为准）"
+    return m
+
+
+def list_actions(addr, passphrase, timeout=5.0):
+    """问游戏要一份「现在能触发的动作」清单"""
+    out = {"ok": False, "err": "", "actions": []}
+    try:
+        with grpc.insecure_channel(addr) as ch:
+            stub = api_pb2_grpc.GameTelemetryServiceStub(ch)
+            r = stub.ListTriggerableActions(api_pb2.ListTriggerableActionsRequest(),
+                                            metadata=_md(passphrase), timeout=timeout)
+            out["ok"] = True
+            out["actions"] = [{"n": a.action_name, "c": a.category or "", "h": bool(a.holdable)}
+                              for a in r.actions]
+    except grpc.RpcError as e:
+        out["err"] = friendly("%s: %s" % (e.code().name, (e.details() or "").strip()))
+    except Exception as e:                       # noqa: BLE001
+        out["err"] = friendly("%s: %s" % (type(e).__name__, e))
+    return out
+
+
+def trigger_action(addr, passphrase, name, hold_ms=0, timeout=5.0):
+    """按一下某个游戏动作（收放起落架、开关舱门、分配电力……都走这里）"""
+    out = {"ok": False, "status": -1, "msg": ""}
+    try:
+        req = api_pb2.TriggerGameActionRequest(action_name=str(name))
+        if hold_ms:
+            req.hold_ms = int(hold_ms)
+        with grpc.insecure_channel(addr) as ch:
+            stub = api_pb2_grpc.GameTelemetryServiceStub(ch)
+            r = stub.TriggerGameAction(req, metadata=_md(passphrase), timeout=timeout)
+            st = int(r.status)
+            out["status"] = st
+            out["ok"] = (st == 1)
+            txt = (r.message or "").strip()
+            base = ACTION_STATUS.get(st, "状态 %d" % st)
+            out["msg"] = txt or base
+            if st == 2:
+                out["msg"] = "这艘船/当前状态没有这个动作（用「重新拉动作清单」以游戏返回的为准）"
+            elif st == 3:
+                out["msg"] = "游戏里这张动作表没激活：先坐进驾驶位"
+            elif st == 4:
+                out["msg"] = "按太快了，等一下再按"
+            elif st == 6:
+                out["msg"] = "这个动作不支持长按"
+            elif st == 7:
+                out["msg"] = "游戏现在屏蔽这个动作（过场/菜单/昏迷）"
+    except grpc.RpcError as e:
+        out["msg"] = friendly("%s: %s" % (e.code().name, (e.details() or "").strip()))
+    except Exception as e:                       # noqa: BLE001
+        out["msg"] = friendly("%s: %s" % (type(e).__name__, e))
+    return out
 
 
 def stream_worker(addr, passphrase, after_rejection):

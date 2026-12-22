@@ -9,7 +9,8 @@ a = Analysis(
     ["desktop.py"],
     pathex=[PROJ, GEN],
     binaries=[],
-    datas=[(os.path.join(PROJ, "icon256.png"), ".")],
+    datas=[(os.path.join(PROJ, "icon256.png"), "."),
+           (os.path.join(PROJ, "web"), "web")],
     hiddenimports=[
         "sc.game.telemetry.v1.api_pb2",
         "sc.game.telemetry.v1.api_pb2_grpc",
@@ -20,6 +21,7 @@ a = Analysis(
         "serial.tools.list_ports",
         "studio",
         "bridge",
+        "webserve",
     ],
     hookspath=[],
     hooksconfig={},

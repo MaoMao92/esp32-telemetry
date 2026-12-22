@@ -11,6 +11,7 @@ SC 遥测上位机 · 桌面版（Qt 原生窗口，不开浏览器、不起本�
 """
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -22,6 +23,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import studio  # noqa: E402  复用字段表 / 渲染 / 切页 / 串口 / 配置
+import bridge  # noqa: E402  gRPC 采集 + 回传动作（TriggerGameAction）
+import sc_actions  # noqa: E402  SDK 字段表里的官方动作 id（游戏没连上时的底表）
+import webserve  # noqa: E402  给 iPad / 手机浏览器看的座舱页（后台 HTTP）
 
 from PySide6.QtCore import Qt, QTimer, QSize, Signal  # noqa: E402
 from PySide6.QtGui import (QImage, QPainter, QFont, QColor, QPixmap, QIcon,  # noqa: E402
@@ -31,7 +35,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QLineEdit, QComboBox, QPushButton, QSpinBox,
                                QListWidget, QTreeWidget, QTreeWidgetItem, QHeaderView,
                                QSizePolicy, QFrame, QMessageBox, QRadioButton,
-                               QCheckBox, QStackedWidget)
+                               QCheckBox, QStackedWidget, QTabWidget, QListWidgetItem,
+                               QScrollArea)
 
 SCALE = 4
 OLED_W, OLED_H = 128, 64
@@ -98,6 +103,24 @@ QMenu::item { padding: 5px 18px; }
 QMenu::item:selected { background: #14413c; color: #ffffff; }
 QToolTip { background: #0e141c; color: #e8f1fb; border: 1px solid #2b3b4d; padding: 3px 6px; }
 QHeaderView::section { background: #182231; color: #b9c9da; border: 0; padding: 4px; }
+/* 中间那两个页签（页面编排 / 网页端）：跟着深色主题走 */
+QTabWidget { background: #0b0f14; }
+/* 页签和内容连成一块：pane 上边线压在页签底边上，选中的页签底色 = pane 底色 */
+QTabWidget::pane { border: 1px solid #1f2a37; border-radius: 0 6px 6px 6px;
+    background: #0b0f14; top: -1px; }
+QTabBar { background: #0b0f14; }
+QTabBar::tab { background: #10161f; color: #8fa3b8; border: 1px solid #1f2a37;
+    border-bottom: 0; padding: 6px 16px; margin-right: 3px; margin-bottom: 0;
+    border-top-left-radius: 6px; border-top-right-radius: 6px; }
+QTabBar::tab:selected { background: #0b0f14; color: #7ee7d6; border-color: #2f7f76;
+    border-bottom-color: #0b0f14; }
+QTabBar::tab:hover { color: #dbe6f2; }
+/* 滚动区域（网页端那栏套了 QScrollArea）：不写这段会露出系统浅色底，看着像一圈白边 */
+QScrollArea { background: #0b0f14; border: 0; }
+QScrollArea > QWidget > QWidget { background: #0b0f14; }
+QScrollArea > QWidget > QScrollBar { background: #121821; }
+QAbstractScrollArea::corner { background: #0b0f14; }
+QTreeWidget::branch { background: transparent; }
 QScrollBar:vertical { background: #121821; width: 10px; margin: 0; }
 QScrollBar::handle:vertical { background: #22303f; border-radius: 5px; min-height: 24px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
@@ -111,6 +134,34 @@ QLabel#dim { color: #7d8ea3; }
 QLabel#warn { color: #ff7b72; }
 QLabel#screen { background: #000; border: 1px solid #1f2a37; border-radius: 4px; }
 """
+
+
+# ------------------------------------------------------------------ 动作分类
+# 动作 id / 中文名里命中哪组关键词就算哪组（顺序 = 匹配优先级，别把 flight 放 light 后面）
+ACT_GROUPS = [
+    ("起落架 / 变形", ("landing", "gear", "transform")),
+    ("飞行 / 推进", ("vtol", "thruster", "boost", "decouple", "cruise",
+                    "throttle_swap", "speed_limiter", "master_mode", "flightready",
+                    "flight", "spool")),
+    ("飞行辅助 IFCS", ("ifcs",)),
+    ("电力 / 护盾", ("power", "shield")),
+    ("武器", ("weapon", "guns", "gun_", "missile", "fire", "pip", "ammo", "turret")),
+    ("灯光", ("lights", "light_", "lamp")),
+    ("舱门", ("door",)),
+    ("量子", ("qdrive", "quantum", "qt_")),
+    ("扫描 / 通信 / HUD", ("ping", "scan", "atc", "docking", "hail", "comm",
+                          "hud", "ui_scale", "target")),
+]
+
+
+def act_group(nm, label=""):
+    """动作归到哪个分类：按 id + 中文名一起匹配，匹配不到的进「其它」"""
+    s = (str(nm or "") + " " + str(label or "")).lower()
+    for gname, keys in ACT_GROUPS:
+        for k in keys:
+            if k in s:
+                return gname
+    return "其它"
 
 
 # ------------------------------------------------------------------ 点阵预览
@@ -366,10 +417,24 @@ class App(QMainWindow):
         self._fkey = None
         self._fdata = b""
         self._vals = {}
+        self._pend = {}            # 动作名 -> {"want": 目标灯, "t": 发出时间}，机械动作期间灯闪
         self._preview_key = None
+        self.web_srv = None            # 网页端服务，点了「网页端」才起
+        self.web_port = 8021
+        self._web_state = {"ok": 0}
+        self._web_frame = {"h": ""}
+        self._web_t = 0.0
+        self._actions = {"ok": False, "err": "", "actions": []}   # 游戏能触发的动作缓存
+        self._actions_at = 0.0
+        self._actions_busy = False
+        self._act_res = {"ok": 1, "msg": ""}                      # 上一次动作的回执
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self._flush_save)
+        self._web_tab_at = -1.0
+        self.wsel = 0                  # 网页页里正在编辑第几页（和 ESP 的 self.sel 无关）
+        self._wp_idx = 0               # 平板现在显示第几页（按网页自己的条件算）
+        self._wp_why = ""
         self.screen = Screen()
 
         studio.STATE = STORE
@@ -378,6 +443,7 @@ class App(QMainWindow):
         cfg.setdefault("passphrase", "")
         cfg.setdefault("addr", "127.0.0.1:2942")
         cfg.setdefault("port", "COM3")
+        self.web_port = int(cfg.get("web_port") or 8021)
         if not cfg.get("passphrase"):
             for d in (studio.APP_DIR, HERE, studio.BUNDLE):
                 f = os.path.join(d, "passphrase.txt")
@@ -392,19 +458,24 @@ class App(QMainWindow):
                         pass
 
         self.setWindowTitle("SC 遥测上位机 · 桌面版")
-        self.resize(1300, 820)
+        self.resize(1380, 820)
         self.setMinimumSize(1240, 740)
         self._build_ui()
         self.refresh_ports()
         self.refresh_list()
         self.load_form()
+        self.web_tab_refresh()
         self._start_workers()
 
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self.tick)
         self.tick_timer.start(120)
         if start_live:
-            QTimer.singleShot(500, self.do_live)
+            if (studio.CFG.get("passphrase") or "").strip():
+                QTimer.singleShot(500, lambda: self.do_live(auto=True))
+            else:
+                self.live_status = "没有口令，先用演示数据"
+                self.badge.setText(" 演示数据 ") 
 
     # ---------------- UI
     def _build_ui(self):
@@ -417,9 +488,8 @@ class App(QMainWindow):
 
         mid = QHBoxLayout()
         mid.setSpacing(8)
-        mid.addWidget(self._build_fields(), 0)
-        mid.addWidget(self._build_editor(), 1)
-        mid.addWidget(self._build_preview(), 0)
+        mid.addWidget(self._build_left(), 0)
+        mid.addWidget(self._build_center(), 1)
         v.addLayout(mid, 1)
 
         sb = self.statusBar()
@@ -431,6 +501,721 @@ class App(QMainWindow):
         sb.addPermanentWidget(self.lbl_serial)
 
         QApplication.instance().focusChanged.connect(self._on_focus_changed)
+
+    def _build_left(self):
+        """左栏：全部字段 + 常看数值"""
+        w = QWidget()
+        w.setFixedWidth(252)
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        v.addWidget(self._build_fields(), 1)
+        g = QGroupBox("常看数值")
+        gd = QGridLayout(g)
+        gd.setContentsMargins(8, 6, 8, 8)
+        gd.setHorizontalSpacing(6)
+        gd.setVerticalSpacing(3)
+        gd.setColumnMinimumWidth(0, 74)
+        gd.setColumnMinimumWidth(1, 128)
+        self.kv = {}
+        for i, (k, name) in enumerate([("speed", "速度"), ("alt", "高度"),
+                                       ("shield", "护盾 / 船体"), ("qt", "量子"),
+                                       ("fps", "帧率 / 延迟"), ("hr", "心率")]):
+            lb = self._dim(name)
+            lb.setFixedWidth(74)
+            gd.addWidget(lb, i, 0)
+            val = QLabel("—")
+            val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            val.setMinimumWidth(122)
+            gd.addWidget(val, i, 1)
+            self.kv[k] = val
+        gd.setColumnStretch(1, 1)
+        v.addWidget(g, 0)
+        return w
+
+    def _build_center(self):
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_editor(), "页面编排")
+        sa = QScrollArea()                       # 网页页那栏内容多，套一层滚动条
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sa.setWidget(self._build_web())
+        self.tabs.addTab(sa, "网页端（iPad）")
+        self.tabs.currentChanged.connect(self.on_tab)
+        return self.tabs
+
+    def on_tab(self, i):
+        if i == 1:
+            self.web_tab_refresh()
+
+    # ---------------- 网页端编排（原来只能在 iPad 的编辑页做）
+    def _build_web(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(10, 8, 10, 8)
+        v.setSpacing(6)
+
+        col = QHBoxLayout()
+        col.setSpacing(8)
+        va = QVBoxLayout()          # 左：网页页 + 动作按钮
+        va.setSpacing(6)
+        vb = QVBoxLayout()          # 右：卡片字段（已选 + 分类树）
+        vb.setSpacing(6)
+
+        # ---- 网页自己的页（和 ESP 屏幕那套页完全分开）
+        g0 = QGroupBox("网页页")
+        g0.setToolTip("平板自己的一套页，和 ESP 屏幕的页无关")
+        v0 = QVBoxLayout(g0)
+        v0.setContentsMargins(8, 6, 8, 8)
+        v0.setSpacing(5)
+        h0 = QHBoxLayout()
+        self.wlst = QListWidget()
+        self.wlst.setMinimumHeight(96)
+        self.wlst.setMaximumHeight(96)
+        self.wlst.setMinimumWidth(250)
+        self.wlst.setTextElideMode(Qt.ElideRight)
+        self.wlst.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.wlst.currentRowChanged.connect(self.on_web_page_select)
+        h0.addWidget(self.wlst, 1)
+        wb = QVBoxLayout()
+        wb.setSpacing(3)
+        for txt, cmd, tip in (("↑", lambda: self.web_page_move(-1), "往上挪 = 优先级更高"),
+                              ("↓", lambda: self.web_page_move(1), "往下挪 = 优先级更低"),
+                              ("复制", self.web_page_dup, "连这页的卡片和按钮一起拷一份"),
+                              ("删除", self.web_page_del, "删掉这页（至少留一页）"),
+                              ("新增", self.web_page_new, "加一页空白网页页")):
+            b = QPushButton(txt)
+            b.setFixedWidth(52)
+            b.setToolTip(tip)
+            b.clicked.connect(cmd)
+            wb.addWidget(b)
+        wb.addStretch(1)
+        h0.addLayout(wb)
+        rv = QVBoxLayout()        # 右边一列：页名/阈值/条件 + 锁页 + 端口
+        rv.setSpacing(4)
+
+        self.e_wname = QLineEdit()
+        self.e_wname.setMaximumWidth(110)
+        self.cb_wcond = QComboBox()
+        self.cb_wcond.setMinimumWidth(110)
+        self.cb_wcond.setMaxVisibleItems(14)
+        for _k, lab, _need, _fn in studio.CONDS:
+            self.cb_wcond.addItem(lab)
+        self.cb_wcond.currentIndexChanged.connect(self.on_web_page_edit)
+        self.sp_wthr = QSpinBox()
+        self.sp_wthr.setRange(0, 999)
+        self.sp_wthr.setFixedWidth(72)
+        self.sp_wthr.valueChanged.connect(self.on_web_page_edit)
+        self.e_wname.textEdited.connect(self.on_web_page_edit)
+        ws = QGridLayout()
+        ws.setHorizontalSpacing(8)
+        ws.setVerticalSpacing(4)
+        ws.addWidget(self._dim("页名"), 0, 0)
+        ws.addWidget(self.e_wname, 0, 1)
+        ws.addWidget(self._dim("阈值"), 0, 2)
+        ws.addWidget(self.sp_wthr, 0, 3)
+        ws.addWidget(self._dim("切页条件"), 1, 0)
+        ws.addWidget(self.cb_wcond, 1, 1, 1, 3)
+        ws.setColumnStretch(3, 1)
+        rv.addLayout(ws)
+        self.lbl_wlive = QLabel("")
+        self.lbl_wlive.setObjectName("dim")
+        self.lbl_wlive.setWordWrap(True)
+        rv.addWidget(self.lbl_wlive)
+        hp = QHBoxLayout()
+        hp.addWidget(self._dim("平板锁页"))
+        b = QPushButton("上屏这页")
+        b.setToolTip("让平板固定显示上面选中的这页（不按条件跳）")
+        b.clicked.connect(self.web_pin_this)
+        hp.addWidget(b)
+        b = QPushButton("自动")
+        b.clicked.connect(self.web_unpin)
+        hp.addWidget(b)
+        self.lbl_wpin = QLabel("自动：按条件跳页")
+        self.lbl_wpin.setObjectName("dim")
+        self.lbl_wpin.setWordWrap(True)
+        hp.addWidget(self.lbl_wpin, 1)
+        rv.addLayout(hp)
+        h0.addLayout(rv, 1)
+        v0.addLayout(h0)
+        va.addWidget(g0, 0)
+
+        # ---- 显示字段
+        g1 = QGroupBox("卡片字段 · 最多 8 个（只改选中的那页）")
+        v1 = QVBoxLayout(g1)
+        v1.setContentsMargins(8, 6, 8, 8)
+        v1.setSpacing(4)
+        self.lbl_show = QLabel("已选 0 / 8")
+        self.lbl_show.setObjectName("kanban")
+        hf = QHBoxLayout()
+        hf.addWidget(self.lbl_show)
+        hf.addStretch(1)
+        for txt, cmd in (("↑", lambda: self.web_show_move(-1)),
+                         ("↓", lambda: self.web_show_move(1))):
+            b = QPushButton(txt)
+            b.setFixedWidth(40)
+            b.setToolTip("调这张卡片在平板上的位置（↑ 往前挪）")
+            b.clicked.connect(cmd)
+            hf.addWidget(b)
+        v1.addLayout(hf)
+        self.e_find2 = QLineEdit()
+        self.e_find2.setPlaceholderText("搜字段：护盾 / 燃料 / 灯 …")
+        self.e_find2.setClearButtonEnabled(True)
+        self.e_find2.textChanged.connect(self.filter_web_show)
+        v1.addWidget(self.e_find2)
+        v1.addWidget(self._dim("已选（顺序 = 平板上卡片的顺序，取消勾选就去掉）"))
+        self.lst_show = QListWidget()
+        self.lst_show.setMinimumHeight(120)
+        self.lst_show.setMaximumHeight(200)
+        self.lst_show.setTextElideMode(Qt.ElideNone)
+        self.lst_show.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.lst_show.itemChanged.connect(self.on_web_show_item)
+        v1.addWidget(self.lst_show)
+        v1.addWidget(self._dim("全部 143 个字段（点分类标题展开 / 收起，勾上就加到这一页）"))
+        self.tree_pick = QTreeWidget()
+        self.tree_pick.setColumnCount(1)
+        self.tree_pick.setHeaderHidden(True)
+        self.tree_pick.setRootIsDecorated(True)
+        self.tree_pick.setIndentation(12)
+        self.tree_pick.setMinimumHeight(200)
+        self.tree_pick.setTextElideMode(Qt.ElideNone)
+        self.tree_pick.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tree_pick.itemChanged.connect(self.on_pick_item)
+        self.tree_pick.itemClicked.connect(self.on_pick_click)
+        self.tree_pick.itemExpanded.connect(lambda it: self._pick_glyph(it, True))
+        self.tree_pick.itemCollapsed.connect(lambda it: self._pick_glyph(it, False))
+        v1.addWidget(self.tree_pick, 1)
+        vb.addWidget(g1, 1)
+
+        # ---- 动作按钮
+        g2 = QGroupBox("动作按钮 · 最多 12 个（只改选中的那页）")
+        v2 = QVBoxLayout(g2)
+        v2.setContentsMargins(8, 6, 8, 8)
+        v2.setSpacing(4)
+        hb = QHBoxLayout()
+        self.lbl_btn = QLabel("已选 0 / 12")
+        self.lbl_btn.setObjectName("kanban")
+        hb.addWidget(self.lbl_btn)
+        hb.addStretch(1)
+        for txt, cmd in (("↑", lambda: self.web_btn_move(-1)),
+                         ("↓", lambda: self.web_btn_move(1))):
+            b = QPushButton(txt)
+            b.setFixedWidth(40)
+            b.clicked.connect(cmd)
+            hb.addWidget(b)
+        b = QPushButton("到游戏里重新拉清单")
+        b.clicked.connect(lambda: self.actions_refresh(force=True))
+        hb.addWidget(b)
+        v2.addLayout(hb)
+        self.e_find3 = QLineEdit()
+        self.e_find3.setPlaceholderText("搜动作：灯光 / 起落架 / 电源 …（绿色=已选）")
+        self.e_find3.setClearButtonEnabled(True)
+        self.e_find3.textChanged.connect(self.filter_web_btn)
+        v2.addWidget(self.e_find3)
+        v2.addWidget(self._dim("已选（顺序 = 平板上的排列，取消勾选就去掉）"))
+        self.lst_btn = QListWidget()
+        self.lst_btn.setMinimumHeight(84)
+        self.lst_btn.setMaximumHeight(120)
+        self.lst_btn.setTextElideMode(Qt.ElideNone)
+        self.lst_btn.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.lst_btn.itemChanged.connect(self.on_web_btn_item)
+        v2.addWidget(self.lst_btn)
+        v2.addWidget(self._dim("全部动作（点分类标题展开 / 收起，勾上就加到这一页）"))
+        self.tree_btn = QTreeWidget()
+        self.tree_btn.setColumnCount(1)
+        self.tree_btn.setHeaderHidden(True)
+        self.tree_btn.setRootIsDecorated(True)
+        self.tree_btn.setIndentation(12)
+        self.tree_btn.setMinimumHeight(120)
+        self.tree_btn.setTextElideMode(Qt.ElideNone)
+        self.tree_btn.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tree_btn.itemChanged.connect(self.on_btn_pick_item)
+        self.tree_btn.itemClicked.connect(self.on_btn_pick_click)
+        self.tree_btn.itemExpanded.connect(lambda it: self._btn_glyph(it, True))
+        self.tree_btn.itemCollapsed.connect(lambda it: self._btn_glyph(it, False))
+        v2.addWidget(self.tree_btn, 1)
+        va.addWidget(g2, 1)
+        col.addLayout(va, 1)
+        col.addLayout(vb, 1)
+        v.addLayout(col, 1)
+
+        hw = QHBoxLayout()
+        hw.addWidget(self._dim("网页端口"))
+        self.sp_wport = QSpinBox()
+        self.sp_wport.setRange(1024, 65535)
+        self.sp_wport.setValue(int(studio.CFG.get("web_port") or 8021))
+        self.sp_wport.setFixedWidth(96)
+        self.sp_wport.setToolTip("改完要重新点一次右上角「网页端」才生效")
+        hw.addWidget(self.sp_wport)
+        self.lbl_wurl = QLabel("")
+        self.lbl_wurl.setStyleSheet("color:#4fd1c5")
+        self.lbl_wurl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        hw.addWidget(self.lbl_wurl, 1)
+        rv.addLayout(hw)          # 端口和地址并进「网页页」分组，别在底下再占一行
+        return w
+
+    def web_page_label(self, i, p):
+        ent = studio.COND_MAP.get(p.get("cond") or "")
+        if ent:
+            ct = ent[0].replace("（兜底页）", "") or "兜底"
+            if ent[1]:
+                ct = "%s %g" % (ct, float(p.get("thr") or 0))
+        else:
+            ct = "兜底"
+        mark = "   ◀ 平板显示中" if i == getattr(self, "_wp_idx", 0) else ""
+        return " %d. %s   · %s%s" % (i + 1, p.get("name") or "网页", ct, mark)
+
+    def web_tab_refresh(self):
+        """刷新「网页端」页签：网页页列表 + 选中那页的页名/条件 + 这页的卡片和按钮"""
+        wc = self.web_conf()
+        pgs = wc.get("pages") or []
+        if not pgs:
+            return
+        self.wsel = max(0, min(int(getattr(self, "wsel", 0)), len(pgs) - 1))
+        live_i = int(getattr(self, "_wp_idx", 0))
+        live_why = str(getattr(self, "_wp_why", "") or "")
+
+        self.wlst.blockSignals(True)
+        self.wlst.clear()
+        for i, p in enumerate(pgs):
+            it = QListWidgetItem(self.web_page_label(i, p))
+            if i == live_i:
+                it.setForeground(QColor("#ffc95b"))
+            self.wlst.addItem(it)
+        self.wlst.setCurrentRow(self.wsel)
+        self.wlst.blockSignals(False)
+
+        p = pgs[self.wsel]
+        self.e_wname.blockSignals(True)
+        self.e_wname.setText(p.get("name") or "")
+        self.e_wname.blockSignals(False)
+        ent = studio.COND_MAP.get(p.get("cond") or "")
+        ci = 0
+        for i, (k, _l, _n, _f) in enumerate(studio.CONDS):
+            if k == (p.get("cond") or ""):
+                ci = i
+                break
+        self.cb_wcond.blockSignals(True)
+        self.cb_wcond.setCurrentIndex(ci)
+        self.cb_wcond.blockSignals(False)
+        self.sp_wthr.blockSignals(True)
+        self.sp_wthr.setValue(int(float(p.get("thr") or 0)))
+        self.sp_wthr.setEnabled(bool(ent and ent[1]))
+        self.sp_wthr.blockSignals(False)
+        self.lbl_wlive.setText(
+            "平板现在：第 %d/%d 页「%s」%s" % (
+                live_i + 1, len(pgs), pgs[live_i].get("name") or "网页",
+                (" · %s" % live_why) if live_why else ""))
+        wpin = self.web_pin_index()
+        if 0 <= wpin < len(pgs):
+            self.lbl_wpin.setText("锁页中")
+        else:
+            self.lbl_wpin.setText("自动：按条件跳")
+
+        show = list(p.get("show") or [])
+        btns = [b.get("n") for b in (p.get("btns") or [])]
+        self.lbl_show.setText("已选 %d / 8%s" % (len(show), "（满了，想换先取消一个）" if len(show) >= 8 else ""))
+        self.lbl_btn.setText("已选 %d / 12%s" % (len(btns), "（满了，想换先取消一个）" if len(btns) >= 12 else ""))
+
+        self.lst_show.blockSignals(True)
+        self.lst_show.clear()
+        fmap = dict((k, (lab, grp)) for k, lab, grp, _fn in studio.FIELDS)
+        for i, key in enumerate(show):      # 只放已选的，顺序 = 平板卡片顺序
+            lab, grp = fmap.get(key, (key, ""))
+            it = QListWidgetItem("%d. %s  ·  %s" % (i + 1, lab, grp))
+            it.setData(Qt.UserRole, key)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            it.setForeground(QColor("#00eebc"))
+            self.lst_show.addItem(it)
+        self.lst_show.blockSignals(False)
+        self.fill_pick(show)
+
+        self.lst_btn.blockSignals(True)
+        self.lst_btn.clear()
+        for i, nm in enumerate(btns):        # 只放已选的，顺序 = 平板按钮顺序
+            lab = sc_actions.label_of(nm)
+            it = QListWidgetItem("%d. %s   (%s)" % (i + 1, lab, nm))
+            it.setData(Qt.UserRole, nm)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            it.setForeground(QColor("#00eebc"))
+            self.lst_btn.addItem(it)
+        self.lst_btn.blockSignals(False)
+        self.fill_btn_pick(btns)
+        # 没选中行时默认选第一行，这样直接点 ↑ / ↓ 也有东西可挪
+        if self.lst_show.count() and self.lst_show.currentRow() < 0:
+            self.lst_show.setCurrentRow(0)
+        if self.lst_btn.count() and self.lst_btn.currentRow() < 0:
+            self.lst_btn.setCurrentRow(0)
+        if self.web_srv is not None:
+            self.lbl_wurl.setText("http://%s:%d/lite" % (webserve.lan_ip(), self.web_port))
+        else:
+            self.lbl_wurl.setText("（网页端没开：点右上角「网页端」）")
+
+    def _pick_glyph(self, item, opened):
+        if item is None or item.data(0, Qt.UserRole):
+            return
+        t = item.text(0)
+        if t:
+            item.setText(0, ("▾" if opened else "▸") + t[1:])
+
+    def fill_pick(self, sel):
+        """「全部字段」：按 11 个分类铺开，分类行能展开/收起，叶子勾上=加到这一页"""
+        t = self.tree_pick
+        if t is None:
+            return
+        opened = {}
+        for i in range(t.topLevelItemCount()):
+            it = t.topLevelItem(i)
+            opened[str(it.data(0, Qt.UserRole + 1) or "")] = it.isExpanded()
+        sel = list(sel or [])
+        t.blockSignals(True)
+        t.clear()
+        counts = {}
+        for k in sel:
+            ent = studio.FIELD_MAP.get(k)
+            if ent:
+                counts[ent[1]] = counts.get(ent[1], 0) + 1
+        last = None
+        par = None
+        for key, label, grp, _fn in studio.FIELDS:
+            if grp != last:
+                n = sum(1 for _k, _l, _g, _f in studio.FIELDS if _g == grp)
+                got = counts.get(grp, 0)
+                txt = "▾ %s（%d）%s" % (grp, n, (" · 已选 %d" % got) if got else "")
+                par = QTreeWidgetItem([txt])
+                par.setFlags(Qt.ItemIsEnabled)
+                f = par.font(0)
+                f.setBold(True)
+                par.setFont(0, f)
+                par.setForeground(0, QColor("#4fd1c5"))
+                par.setData(0, Qt.UserRole + 1, grp)
+                par.setToolTip(0, "点一下展开 / 收起这一分类")
+                t.addTopLevelItem(par)
+                par.setExpanded(opened.get(grp, bool(got)))
+                last = grp
+            it = QTreeWidgetItem([label])
+            it.setData(0, Qt.UserRole, key)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(0, Qt.Checked if key in sel else Qt.Unchecked)
+            it.setForeground(0, QColor("#00eebc") if key in sel else QColor("#dbe6f2"))
+            par.addChild(it)
+        t.blockSignals(False)
+
+    def on_pick_click(self, item, _col):
+        if item is not None and item.childCount() and not item.data(0, Qt.UserRole):
+            item.setExpanded(not item.isExpanded())
+
+    def on_pick_item(self, item, _col):
+        key = str(item.data(0, Qt.UserRole) or "")
+        if not key:
+            return
+        p = self.web_page()
+        if not p:
+            return
+        show = [k for k in (p.get("show") or []) if k != key]
+        if item.checkState(0) == Qt.Checked:
+            if len(show) >= 8:
+                self.tree_pick.blockSignals(True)
+                item.setCheckState(0, Qt.Unchecked)
+                self.tree_pick.blockSignals(False)
+                self.lbl_show.setText("已选 8 / 8（满了，想换先取消一个）")
+                return
+            show.append(key)
+        p["show"] = show
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def _btn_glyph(self, item, opened):
+        if item is None or item.data(0, Qt.UserRole):
+            return
+        t = item.text(0)
+        if t:
+            item.setText(0, ("▾" if opened else "▸") + t[1:])
+
+    def fill_btn_pick(self, sel):
+        """「全部动作」：按 10 个分类铺开（起落架/飞行/IFCS/电力护盾/武器/灯光/舱门/量子/扫描通信/其它）"""
+        t = self.tree_btn
+        if t is None:
+            return
+        opened = {}
+        for i in range(t.topLevelItemCount()):
+            it = t.topLevelItem(i)
+            opened[str(it.data(0, Qt.UserRole + 1) or "")] = it.isExpanded()
+        sel = list(sel or [])
+        acts = sc_actions.merge(self._actions.get("actions") or [])
+        buckets = {}
+        order = [g for g, _k in ACT_GROUPS] + ["其它"]
+        for a in acts:
+            nm = a.get("n") if isinstance(a, dict) else str(a)
+            if not nm:
+                continue
+            lab = sc_actions.label_of(nm)
+            g = act_group(nm, lab)
+            buckets.setdefault(g, []).append((nm, lab))
+        t.blockSignals(True)
+        t.clear()
+        for g in order:
+            items = buckets.get(g) or []
+            if not items:
+                continue
+            got = sum(1 for nm, _l in items if nm in sel)
+            par = QTreeWidgetItem(["▾ %s（%d）%s" % (g, len(items), (" · 已选 %d" % got) if got else "")])
+            par.setFlags(Qt.ItemIsEnabled)
+            f = par.font(0)
+            f.setBold(True)
+            par.setFont(0, f)
+            par.setForeground(0, QColor("#4fd1c5"))
+            par.setData(0, Qt.UserRole + 1, g)
+            par.setToolTip(0, "点一下展开 / 收起这一分类")
+            t.addTopLevelItem(par)
+            par.setExpanded(opened.get(g, bool(got)))
+            for nm, lab in items:
+                it = QTreeWidgetItem(["%s   (%s)" % (lab, nm)])
+                it.setData(0, Qt.UserRole, nm)
+                it.setToolTip(0, nm)
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(0, Qt.Checked if nm in sel else Qt.Unchecked)
+                it.setForeground(0, QColor("#00eebc") if nm in sel else QColor("#dbe6f2"))
+                par.addChild(it)
+        t.blockSignals(False)
+
+    def on_btn_pick_click(self, item, _col):
+        if item is not None and item.childCount() and not item.data(0, Qt.UserRole):
+            item.setExpanded(not item.isExpanded())
+
+    def on_btn_pick_item(self, item, _col):
+        nm = str(item.data(0, Qt.UserRole) or "")
+        if not nm:
+            return
+        p = self.web_page()
+        if not p:
+            return
+        btns = [b for b in (p.get("btns") or []) if b.get("n") != nm]
+        if item.checkState(0) == Qt.Checked:
+            if len(btns) >= 12:
+                self.tree_btn.blockSignals(True)
+                item.setCheckState(0, Qt.Unchecked)
+                self.tree_btn.blockSignals(False)
+                self.lbl_btn.setText("已选 12 / 12（满了，想换先取消一个）")
+                return
+            btns.append({"n": nm, "l": sc_actions.label_of(nm)[:16]})
+        p["btns"] = btns
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    # ---- 网页页：选中 / 改名改条件 / 排序 / 复制 / 新增 / 删除
+    def on_web_page_select(self, row):
+        if row < 0:
+            return
+        self.wsel = row
+        self.web_tab_refresh()
+
+    def on_web_page_edit(self, *_a):
+        p = self.web_page()
+        if not p:
+            return
+        p["name"] = (self.e_wname.text().strip() or "网页")[:12]
+        i = self.cb_wcond.currentIndex()
+        if 0 <= i < len(studio.CONDS):
+            p["cond"] = studio.CONDS[i][0]
+            self.sp_wthr.setEnabled(bool(studio.CONDS[i][2]))
+        p["thr"] = float(self.sp_wthr.value())
+        if 0 <= self.wsel < self.wlst.count():
+            self.wlst.blockSignals(True)
+            self.wlst.item(self.wsel).setText(self.web_page_label(self.wsel, p))
+            self.wlst.blockSignals(False)
+        self._save_timer.start(300)
+
+    def web_page_move(self, d):
+        pgs = self.web_pages()
+        i, j = self.wsel, self.wsel + d
+        if not (0 <= i < len(pgs) and 0 <= j < len(pgs)):
+            return
+        pgs.insert(j, pgs.pop(i))
+        self.wsel = j
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def web_page_dup(self):
+        pgs = self.web_pages()
+        if not (0 <= self.wsel < len(pgs)):
+            return
+        p = copy.deepcopy(pgs[self.wsel])
+        p["name"] = ((p.get("name") or "网页") + "2")[:12]
+        pgs.insert(self.wsel + 1, p)
+        self.wsel += 1
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def web_page_new(self):
+        pgs = self.web_pages()
+        pgs.append({"name": "网页 %d" % (len(pgs) + 1), "cond": "", "thr": 0,
+                    "show": ["speed", "alt", "shield", "hull"], "btns": []})
+        self.wsel = len(pgs) - 1
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def web_page_del(self):
+        pgs = self.web_pages()
+        if len(pgs) <= 1:
+            self.status("网页至少要留一页")
+            return
+        pgs.pop(self.wsel)
+        self.wsel = max(0, self.wsel - 1)
+        self.web_conf()["pin"] = -1
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def web_pin_this(self):
+        c = self.web_conf()
+        c["pin"] = int(self.wsel)
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def web_unpin(self):
+        self.web_conf()["pin"] = -1
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def _meta_acts(self):
+        try:
+            return [a.get("n") for a in (self._web_meta().get("acts") or [])]
+        except Exception:      # noqa: BLE001
+            return []
+
+    def filter_web_show(self, text):
+        t = (text or "").strip().lower()
+        for i in range(self.lst_show.count()):
+            it = self.lst_show.item(i)
+            hit = (not t) or (t in it.text().lower()) or (t in str(it.data(Qt.UserRole)).lower())
+            it.setHidden(not hit)
+        # 「全部字段」那棵树也一起过滤：命中的分类自动展开，没命中的分类先收起
+        tr = getattr(self, "tree_pick", None)
+        if tr is None:
+            return
+        for i in range(tr.topLevelItemCount()):
+            grp = tr.topLevelItem(i)
+            gname = grp.text(0).replace("▾", "").replace("▸", "").split("（")[0].strip()
+            shown = 0
+            for j in range(grp.childCount()):
+                ch = grp.child(j)
+                key = str(ch.data(0, Qt.UserRole) or "")
+                hit = (not t) or (t in ch.text(0).lower()) or (t in key.lower()) or (t in gname.lower())
+                ch.setHidden(not hit)
+                shown += 1 if hit else 0
+            grp.setHidden(shown == 0)
+            if t and shown:
+                grp.setExpanded(True)
+
+    def filter_web_btn(self, text):
+        t = (text or "").strip().lower()
+        for i in range(self.lst_btn.count()):
+            it = self.lst_btn.item(i)
+            hit = (not t) or (t in it.text().lower()) or (t in str(it.data(Qt.UserRole)).lower())
+            it.setHidden(not hit)
+        tr = getattr(self, "tree_btn", None)
+        if tr is None:
+            return
+        for i in range(tr.topLevelItemCount()):
+            grp = tr.topLevelItem(i)
+            gname = grp.text(0).replace("▾", "").replace("▸", "").split("（")[0].strip()
+            shown = 0
+            for j in range(grp.childCount()):
+                ch = grp.child(j)
+                key = str(ch.data(0, Qt.UserRole) or "")
+                hit = (not t) or (t in ch.text(0).lower()) or (t in key.lower()) or (t in gname.lower())
+                ch.setHidden(not hit)
+                shown += 1 if hit else 0
+            grp.setHidden(shown == 0)
+            if t and shown:
+                grp.setExpanded(True)
+
+    def on_web_show_item(self, it):
+        p = self.web_page()
+        key = str(it.data(Qt.UserRole) or "")
+        if not p or not key:
+            return
+        show = [k for k in (p.get("show") or []) if k != key]
+        if it.checkState() == Qt.Checked:
+            if len(show) >= 8:
+                it.setCheckState(Qt.Unchecked)      # 满了，自动弹回并提示
+                self.lbl_show.setText("已选 8 / 8（满了：先取消一个再选）")
+                return
+            show.append(key)
+        p["show"] = show
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def on_web_btn_item(self, it):
+        p = self.web_page()
+        nm = str(it.data(Qt.UserRole) or "")
+        if not p or not nm:
+            return
+        btns = [b for b in (p.get("btns") or []) if b.get("n") != nm]
+        if it.checkState() == Qt.Checked:
+            if len(btns) >= 12:
+                it.setCheckState(Qt.Unchecked)
+                self.lbl_btn.setText("已选 12 / 12（满了：先取消一个再选）")
+                return
+            btns.append({"n": nm, "l": sc_actions.label_of(nm)[:16]})
+        p["btns"] = btns
+        self.save_cfg()
+        self.web_tab_refresh()
+
+    def web_show_move(self, d):
+        """调这一页里已选字段的顺序 = 调平板上卡片的位置"""
+        it = self.lst_show.currentItem()
+        if it is None:
+            self.lbl_show.setText("先点一下要挪的那一行，再按 ↑ / ↓")
+            return
+        key = str(it.data(Qt.UserRole) or "")
+        p = self.web_page()
+        if not p:
+            return
+        show = list(p.get("show") or [])
+        if key not in show:
+            return
+        i = show.index(key)
+        j = max(0, min(len(show) - 1, i + d))
+        if i == j:
+            return
+        show[i], show[j] = show[j], show[i]
+        p["show"] = show
+        self.save_cfg()
+        self.web_tab_refresh()
+        for k in range(self.lst_show.count()):
+            if str(self.lst_show.item(k).data(Qt.UserRole)) == key:
+                self.lst_show.setCurrentRow(k)
+                break
+
+    def web_btn_move(self, d):
+        it = self.lst_btn.currentItem()
+        if it is None:
+            self.lbl_btn.setText("先点一下要挪的那一行，再按 ↑ / ↓")
+            return
+        nm = str(it.data(Qt.UserRole) or "")
+        p = self.web_page()
+        if not p:
+            return
+        btns = list(p.get("btns") or [])
+        names = [b.get("n") for b in btns]
+        if nm not in names:
+            return
+        i = names.index(nm)
+        j = max(0, min(len(btns) - 1, i + d))
+        if i == j:
+            return
+        btns[i], btns[j] = btns[j], btns[i]
+        p["btns"] = btns
+        self.save_cfg()
+        self.web_tab_refresh()
+        for k in range(self.lst_btn.count()):
+            if str(self.lst_btn.item(k).data(Qt.UserRole)) == nm:
+                self.lst_btn.setCurrentRow(k)
+                break
 
     def _build_top(self):
         cfg = studio.CFG
@@ -522,6 +1307,16 @@ class App(QMainWindow):
         self.btn_serial.setCheckable(True)
         self.btn_serial.toggled.connect(self.toggle_serial)
         r2.addWidget(self.btn_serial)
+
+        self.btn_web = QPushButton("网页端")
+        self.btn_web.setCheckable(True)
+        self.btn_web.setToolTip("给 iPad / 手机浏览器用的座舱页，点了会显示局域网地址")
+        self.btn_web.toggled.connect(self.toggle_web)
+        r2.addWidget(self.btn_web)
+        self.lbl_web = QLabel("")
+        self.lbl_web.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_web.setStyleSheet("color:#4fd1c5")
+        r2.addWidget(self.lbl_web)
         v.addLayout(r2)
         return box
 
@@ -540,11 +1335,22 @@ class App(QMainWindow):
         self.e_find.setClearButtonEnabled(True)
         self.e_find.textChanged.connect(self.filter_fields)
         v.addWidget(self.e_find)
+        hb = QHBoxLayout()
+        hb.setSpacing(4)
+        b = QPushButton("展开全部")
+        b.setFixedHeight(22)
+        b.clicked.connect(lambda: self.set_all_groups(True))
+        hb.addWidget(b)
+        b = QPushButton("收起全部")
+        b.setFixedHeight(22)
+        b.clicked.connect(lambda: self.set_all_groups(False))
+        hb.addWidget(b)
+        v.addLayout(hb)
         self.tree = QTreeWidget()
         self.tree.setColumnCount(2)
         self.tree.setHeaderLabels(["字段", "值"])
-        self.tree.setRootIsDecorated(False)
-        self.tree.setIndentation(8)
+        self.tree.setRootIsDecorated(True)      # 显示分类前面的展开箭头
+        self.tree.setIndentation(12)
         self.tree.setAlternatingRowColors(False)
         self.tree.setSelectionMode(QTreeWidget.SingleSelection)
         self.tree.header().setStretchLastSection(False)
@@ -558,6 +1364,8 @@ class App(QMainWindow):
         self.tree.header().setSectionResizeMode(1, QHeaderView.Interactive)
         self._val_w = 76
         self.tree.itemClicked.connect(self.on_field_click)
+        self.tree.itemExpanded.connect(lambda it: self._grp_glyph(it, True))
+        self.tree.itemCollapsed.connect(lambda it: self._grp_glyph(it, False))
         v.addWidget(self.tree)
 
         self.field_items = {}
@@ -565,12 +1373,14 @@ class App(QMainWindow):
         last = None
         for key, label, grp, _fn in studio.FIELDS:
             if grp != last:
-                grp_item = QTreeWidgetItem(["▏" + grp, ""])
+                n = sum(1 for _k, _l, _g, _f in studio.FIELDS if _g == grp)
+                grp_item = QTreeWidgetItem(["▾ %s（%d）" % (grp, n), ""])
                 grp_item.setFlags(Qt.ItemIsEnabled)
                 f = grp_item.font(0)
                 f.setBold(True)
                 grp_item.setFont(0, f)
                 grp_item.setForeground(0, QColor("#4fd1c5"))
+                grp_item.setToolTip(0, "点一下展开 / 收起这一分类")
                 self.tree.addTopLevelItem(grp_item)
                 grp_item.setExpanded(True)
                 last = grp
@@ -590,8 +1400,9 @@ class App(QMainWindow):
             for j in range(grp.childCount()):
                 ch = grp.child(j)
                 key = ch.data(0, Qt.UserRole) or ""
+                gname = grp.text(0).replace("▾", "").replace("▸", "").split("（")[0].strip()
                 hit = (not t) or (t in ch.text(0).lower()) or (t in key.lower()) \
-                    or (t in grp.text(0).lower())
+                    or (t in gname.lower())
                 ch.setHidden(not hit)
                 shown += 1 if hit else 0
             grp.setHidden(shown == 0)
@@ -599,6 +1410,16 @@ class App(QMainWindow):
                 grp.setExpanded(True)
 
     def _build_editor(self):
+        """「页面编排」页签 = 左边编排表单 + 右边 128×64 预览（预览不再占主界面一整栏）"""
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(8)
+        h.addWidget(self._build_editor_form(), 1)
+        h.addWidget(self._build_preview(), 0)
+        return w
+
+    def _build_editor_form(self):
         g = QGroupBox("页面编排（从上到下 = 抢占优先级）")
         v = QVBoxLayout(g)
         v.setContentsMargins(8, 6, 8, 8)
@@ -632,6 +1453,16 @@ class App(QMainWindow):
         hm.addWidget(self.rb_std)
         hm.addWidget(self.rb_free)
         hm.addStretch(1)
+        b_pin = QPushButton("上屏")
+        b_pin.setFixedWidth(56)
+        b_pin.setToolTip("让板子和平板都固定显示选中的这页（等于勾「锁屏」）")
+        b_pin.clicked.connect(self.pin_this)
+        hm.addWidget(b_pin)
+        b_auto = QPushButton("自动")
+        b_auto.setFixedWidth(56)
+        b_auto.setToolTip("交回状态机：按切页条件自己跳（取消锁屏）")
+        b_auto.clicked.connect(self.unpin_now)
+        hm.addWidget(b_auto)
         v.addLayout(hm)
 
         # 页名 / 阈值 / 切页条件：两种版式共用
@@ -837,31 +1668,16 @@ class App(QMainWindow):
         self.chk_follow = QCheckBox("预览跟随实际显示")
         self.chk_follow.setToolTip("勾上：预览 = 电视上真在播的那页；不勾：预览 = 左边选中的那页")
         hp.addWidget(self.chk_follow)
-        self.chk_pin = QCheckBox("锁屏在这一页")
+        self.chk_pin = QCheckBox("锁屏（不自动切页）")
         self.chk_pin.setToolTip("勾上：不管玩家什么状态，都往板子推选中的这一页（调版式用）")
         hp.addWidget(self.chk_pin)
         hp.addStretch(1)
         v.addLayout(hp)
 
-        box = QFrame()
-        gd = QGridLayout(box)
-        gd.setContentsMargins(6, 8, 6, 0)
-        gd.setHorizontalSpacing(10)
-        gd.setVerticalSpacing(3)
-        self.kv = {}
-        for i, (k, name) in enumerate([("speed", "速度"), ("alt", "高度"),
-                                       ("shield", "护盾 / 船体"), ("qt", "量子"),
-                                       ("fps", "帧率 / 延迟"), ("hr", "心率")]):
-            gd.addWidget(self._dim(name), i, 0)
-            val = QLabel("—")
-            val.setAlignment(Qt.AlignRight)
-            gd.addWidget(val, i, 1)
-            self.kv[k] = val
-        gd.setColumnStretch(1, 1)
-        v.addWidget(box)
-        tip = QLabel("这条线 = 真机现在显示的内容。上面改任何一个字都会立刻重绘，\n"
-                     "点「下发到屏幕」才开始往板子推（10 帧/秒）。")
+        tip = QLabel("不勾锁屏时按玩家状态自动切页（条件写在「页面编排」里），\n"
+                     "上面改任何一个字都会立刻重绘，点「下发到屏幕」才开始往板子推。")
         tip.setObjectName("dim")
+        tip.setWordWrap(True)
         v.addWidget(tip)
         v.addStretch(1)
         return g
@@ -878,14 +1694,18 @@ class App(QMainWindow):
         self.badge.setText(" 演示数据 ")
         self.badge.setStyleSheet("background:#1a150f;color:#f0a03c;border:1px solid #4d3a2a;")
 
-    def do_live(self):
+    def do_live(self, auto=False):
         pw = self.e_pw.text().strip()
         if not pw:
-            QMessageBox.information(self, "要口令",
-                                    "游戏里打开 Options > Comms, FOIP, VR & Head Tracking，\n"
-                                    "拉到最下面点 Game Telemetry Passphrase 复制，\n"
-                                    "粘到上面的「游戏口令」框里，再点「连接游戏」。")
-            self.e_pw.setFocus()
+            self.live_status = "没有口令，连不上游戏（Options > Comms 里复制）"
+            self.badge.setText(" 缺口令 ")
+            self.badge.setStyleSheet("background:#1a150f;color:#f0a03c;border:1px solid #4d3a2a;")
+            if not auto:
+                QMessageBox.information(self, "要口令",
+                                        "游戏里打开 Options > Comms, FOIP, VR & Head Tracking，\n"
+                                        "拉到最下面点 Game Telemetry Passphrase 复制，\n"
+                                        "粘到上面的「游戏口令」框里，再点「连接游戏」。")
+                self.e_pw.setFocus()
             return
         studio.CFG["passphrase"] = pw
         studio.CFG["addr"] = self.e_addr.text().strip() or "127.0.0.1:2942"
@@ -971,6 +1791,381 @@ class App(QMainWindow):
             studio.SER["ser"] = None
             self.serial_on = False
             self.btn_serial.setText("下发到屏幕")
+
+    # ---------------- 网页端（iPad / 手机）
+    #  注意：网页有自己的一套页（web.pages），和 ESP 屏幕那套 page 完全分开，
+    #  锚点：ESP 页在「页面编排」页签、cfg["pages"]；网页页在「网页端」页签、cfg["web"]["pages"]。
+    def web_conf(self):
+        """网页端的配置（存在 ui_config.json 的 web 段）：自己的多页 + 每页的卡片/按钮"""
+        c = studio.CFG.get("web")
+        if not isinstance(c, dict):
+            c = {}
+        show0 = [k for k in (c.get("show") or []) if isinstance(k, str) and k in studio.FIELD_MAP][:8]
+        if not show0:
+            show0 = ["speed", "alt", "shield", "hull", "h_fuel", "qt"]
+        btns0 = [b for b in (c.get("btns") or []) if isinstance(b, dict) and b.get("n")][:12]
+        pgs = c.get("pages")
+        if not isinstance(pgs, list) or not pgs:          # 老配置：把原来那套当成第 1 页
+            pgs = [{"name": "网页 1", "cond": "", "thr": 0,
+                    "show": list(show0), "btns": list(btns0)}]
+            c["pages"] = pgs
+        # 就地规范（同一批 dict 原地改，页里的勾选/顺序改完立刻就是最终值）
+        keep = []
+        for p in pgs:
+            if not isinstance(p, dict):
+                continue
+            p["name"] = str(p.get("name") or ("网页 %d" % (len(keep) + 1)))[:12]
+            cond = str(p.get("cond") or "")
+            p["cond"] = cond if cond in studio.COND_MAP else ""
+            try:
+                p["thr"] = float(p.get("thr") or 0)
+            except (TypeError, ValueError):
+                p["thr"] = 0.0
+            p["show"] = [k for k in (p.get("show") or [])
+                         if isinstance(k, str) and k in studio.FIELD_MAP][:8]
+            bs = []
+            for b in (p.get("btns") or [])[:12]:
+                if isinstance(b, dict) and b.get("n"):
+                    bs.append({"n": str(b["n"]), "l": str(b.get("l") or b["n"])[:16]})
+            p["btns"] = bs
+            keep.append(p)
+        if not keep:
+            keep = [{"name": "网页 1", "cond": "", "thr": 0,
+                     "show": list(show0), "btns": list(btns0)}]
+        c["pages"] = keep
+        pgs = keep
+        try:
+            c["pin"] = int(c.get("pin", -1) if c.get("pin") is not None else -1)
+        except (TypeError, ValueError):
+            c["pin"] = -1
+        if not (0 <= c["pin"] < len(pgs)):
+            c["pin"] = -1
+        c["show"] = list(pgs[0]["show"])                  # 兼容旧字段：跟着第 1 页
+        c["btns"] = list(pgs[0]["btns"])
+        studio.CFG["web"] = c
+        return c
+
+    def web_pages(self):
+        return self.web_conf().get("pages") or []
+
+    def web_page(self, i=None):
+        ps = self.web_pages()
+        if not ps:
+            return None
+        if i is None:
+            i = getattr(self, "wsel", 0)
+        return ps[max(0, min(len(ps) - 1, int(i)))]
+
+    def web_pin_index(self):
+        """平板锁在第几页：-1 = 自动。注意 0 是合法页号，不能用 `or -1`"""
+        v = self.web_conf().get("pin")
+        try:
+            i = int(v)
+        except (TypeError, ValueError):
+            return -1
+        return i if 0 <= i < len(self.web_pages()) else -1
+
+    def web_live(self, d):
+        """网页页按自己的切页条件判：从上到下，先命中先显示（和 ESP 那套互不影响）"""
+        ps = self.web_pages()
+        if not ps:
+            return 0, ""
+        pin = int(self.web_conf().get("pin", -1) if self.web_conf().get("pin") is not None else -1)
+        if 0 <= pin < len(ps):
+            return pin, "锁页"
+        for i, p in enumerate(ps):
+            ent = studio.COND_MAP.get(p.get("cond") or "")
+            hit = False
+            if ent:
+                try:
+                    hit = bool(ent[2](d, float(p.get("thr") or 0)))
+                except Exception:      # noqa: BLE001  条件函数遇到空数据别把界面拖死
+                    hit = False
+            if hit:
+                return i, (ent[0] if ent else "")
+        return 0, "没命中任何条件（兜底页）"
+
+    def toggle_web(self, on):
+        if on:
+            try:
+                self.web_srv = webserve.start(self.web_port)
+            except OSError as e:
+                self.btn_web.setChecked(False)
+                QMessageBox.warning(self, "网页端起不来",
+                                    "端口 %d 被占用或没权限：%s\n换一个端口可以先关掉别的程序。" % (self.web_port, e))
+                return
+            webserve.state_source(lambda: self._web_state,
+                                  lambda: self._web_frame,
+                                  self._web_meta)
+            self.web_conf()
+            ip = webserve.lan_ip()
+            self.lbl_web.setText("  iPad 打开 http://%s:%d/" % (ip, self.web_port))
+            self.btn_web.setText("关网页端")
+            studio.CFG["web_port"] = self.web_port
+            self.save_cfg()
+            self.actions_refresh(force=True)
+        else:
+            try:
+                if self.web_srv is not None:
+                    self.web_srv.shutdown()
+                    self.web_srv.server_close()
+            except Exception:      # noqa: BLE001
+                pass
+            self.web_srv = None
+            webserve.state_source(None, None, None)
+            self.lbl_web.setText("")
+            self.btn_web.setText("网页端")
+
+    def _web_meta(self):
+        """网页编辑面板要的东西：138 个字段名 + 游戏能触发的动作 + 当前配置"""
+        wc = self.web_conf()
+        wps = wc.get("pages") or []
+        w0 = self.web_page() or {"show": [], "btns": []}
+        live = self._actions.get("actions") or []
+        return {
+            "fld": [[k, label, grp] for k, label, grp, _fn in studio.FIELDS],
+            "conds": [[k, label, 1 if need else 0] for k, label, need, _fn in studio.CONDS],
+            "web": {"show": list(w0.get("show") or []),
+                    "btns": list(w0.get("btns") or []),
+                    "i": int(getattr(self, "wsel", 0)), "n": len(wps),
+                    "name": w0.get("name") or "",
+                    "pages": [(p.get("name") or ("网页%d" % (i + 1)))
+                              for i, p in enumerate(wps)]},
+            "acts": sc_actions.merge(live),
+            "actsLive": len(live),
+            "actsErr": self._actions.get("err") or "",
+            "pgs": [{"name": p.get("name") or ("页%d" % (i + 1)),
+                     "cond": p.get("cond") or "",
+                     "thr": float(p.get("thr") or 0),
+                     "free": 1 if studio.is_free(p) else 0}
+                    for i, p in enumerate(self.pages())],
+        }
+
+    # ---- 游戏动作：列表 + 触发（都丢到线程里，别卡界面）
+    def actions_refresh(self, force=False):
+        if self._actions_busy:
+            return
+        if not force and time.monotonic() - self._actions_at < 30:
+            return
+        self._actions_busy = True
+
+        def run():
+            try:
+                r = bridge.list_actions(self.e_addr.text().strip() or "127.0.0.1:2942",
+                                        self.e_pw.text())
+            except Exception as e:      # noqa: BLE001
+                r = {"ok": False, "err": str(e), "actions": []}
+            self._actions = r
+            self._actions_at = time.monotonic()
+            self._actions_busy = False
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _qt_block(self):
+        """量子跃迁前置检查：返回挡住的理由，空串表示可以发"""
+        v = self._vals or {}
+        qt = str(v.get("qt") or "")
+        if qt in ("校准", "跃迁"):      # 已经在跳：放行，用来取消
+            return ""
+        miss = []
+        if str(v.get("mode") or "") != "NAV":
+            miss.append("现在是 %s 模式，量子只能在 NAV 模式起跳" % (v.get("mode") or "未知"))
+        dest = str(v.get("qt_dest") or "")
+        if dest in ("", "--", "未指定", "无"):
+            miss.append("还没选量子目标（先在星图里点一个目的地）")
+        cal = str(v.get("qt_calib") or "0").replace("%", "").strip()
+        try:
+            calv = float(cal or 0)
+        except ValueError:
+            calv = 0.0
+        if calv < 99.5:
+            miss.append("量子校准只有 %d%%（等它到 100%%，或重新选目标加速校准）" % int(calv))
+        if not miss:
+            return ""
+        return "没能起跳 —— " + "；".join(miss)
+
+    def game_trigger(self, name, hold_ms=0):
+        lab = sc_actions.label_of(name)
+        # 量子跃迁有前置条件：不满足时游戏只回 OK 什么也不做，这里先挡住并说清楚
+        if name == "v_toggle_qdrive_engagement":
+            why = self._qt_block()
+            if why:
+                self._act_res = {"ok": 0, "pend": 0, "n": name, "l": lab,
+                                 "msg": "%s：%s" % (lab, why), "at": time.time()}
+                self.actions_refresh()
+                return
+        self._act_res = {"ok": 1, "pend": 1,
+                         "n": name, "l": lab,
+                         "msg": "%s：已发送，等游戏回执…" % lab,
+                         "at": time.time()}
+        # 记下「应该变成什么」，机械动作期间灯一直闪，真变过来才停
+        try:
+            f, want = sc_actions.want_of(name, self._vals)
+            if f:
+                self._pend[name] = {"f": f, "want": want,
+                                    "before": sc_actions._norm(self._vals.get(f)),
+                                    "t": time.time()}
+        except Exception:      # noqa: BLE001
+            pass
+        self.actions_refresh()
+
+        def run():
+            r = bridge.trigger_action(self.e_addr.text().strip() or "127.0.0.1:2942",
+                                      self.e_pw.text(), name, hold_ms)
+            self._act_res = {"ok": 1 if r.get("ok") else 0, "pend": 0,
+                             "n": name, "l": lab,
+                             "msg": "%s：%s" % (lab, r.get("msg") or "?"),
+                             "at": time.time()}
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def web_cmd(self, c):
+        """网页端发来的指令（在 GUI 线程里执行）"""
+        a = str(c.get("a") or "")
+        if a == "page":
+            self.web_goto(int(c.get("i") or 0))
+        elif a == "pin":
+            self.chk_pin.setChecked(bool(c.get("v")))
+        elif a == "hz":
+            self.sp_hz.setValue(max(2, min(30, int(c.get("v") or 10))))
+        elif a == "dwell":
+            self.sp_dwell.setValue(max(0, min(10000, int(c.get("v") or 1800))))
+        elif a == "game":
+            self.game_trigger(str(c.get("n") or ""), int(c.get("h") or 0))
+        elif a == "actlist":
+            self.actions_refresh(force=True)
+        elif a == "cfg":
+            p = self.web_page()          # 只改当前选中的这一「网页页」
+            if p is None:
+                return
+            show = c.get("show")
+            if isinstance(show, list):
+                p["show"] = [k for k in show if k in studio.FIELD_MAP][:8]
+            btns = c.get("btns")
+            if isinstance(btns, list):
+                out = []
+                for b in btns[:12]:
+                    if isinstance(b, dict) and b.get("n"):
+                        out.append({"n": str(b["n"]), "l": str(b.get("l") or b["n"])[:16]})
+                p["btns"] = out
+            self.save_cfg()
+            self._web_state = dict(self._web_state or {})
+        elif a == "pg":
+            self.web_pg(c)
+
+    def web_pg(self, c):
+        """网页端「页面」区发来的指令：选页 / 改名 / 改条件 / 排序 / 复制 / 删除"""
+        op = str(c.get("op") or "")
+        ps = self.pages()
+        try:
+            i = int(c.get("i") or 0)
+        except (TypeError, ValueError):
+            i = 0
+        if not ps:
+            return
+        i = max(0, min(len(ps) - 1, i))
+        if op == "sel":
+            self.web_goto(i)
+            return
+        if op == "set":                       # 一次把页名 + 切页条件 + 阈值都存下
+            p = ps[i]
+            nm = str(c.get("name") or "").strip()
+            if nm:
+                p["name"] = nm[:12]
+            k = str(c.get("cond") or "")
+            if k in studio.COND_MAP:
+                p["cond"] = k
+            try:
+                p["thr"] = float(c.get("thr") or 0)
+            except (TypeError, ValueError):
+                pass
+            self.sel = i
+            self.refresh_list()
+            self.load_form()
+        elif op == "move":
+            d = -1 if str(c.get("d") or "") in ("-1", "u") else 1
+            j = i + d
+            if 0 <= j < len(ps):
+                ps.insert(j, ps.pop(i))
+                self.sel = j
+                self.refresh_list()
+                self.load_form()
+        elif op == "add":                     # 复制这一页（els 深拷贝），插在后面
+            p = copy.deepcopy(ps[i])
+            p["name"] = ((p.get("name") or "页") + "2")[:12]
+            ps.insert(i + 1, p)
+            self.sel = i + 1
+            self.refresh_list()
+            self.load_form()
+        elif op == "del":
+            if len(ps) > 1:
+                ps.pop(i)
+                self.sel = max(0, min(i, len(ps) - 1))
+                self.refresh_list()
+                self.load_form()
+        else:
+            return
+        self._preview_key = None
+        self._save_timer.start(300)
+
+    def web_goto(self, i):
+        """网页上点了某页：列表选中 + 顺手锁页，让板子立刻切过去"""
+        ps = self.pages()
+        if not ps:
+            return
+        i = max(0, min(len(ps) - 1, int(i)))
+        if self.lst.currentRow() != i:
+            self.lst.setCurrentRow(i)      # 会触发 on_select
+        else:
+            self.on_select(i)
+        if not self.chk_pin.isChecked():
+            self.chk_pin.setChecked(True)
+
+    def _web_payload(self, d, stale, age, pages, idx, live_page, vals=None,
+                     wpw=None, widx=0, wwhy=""):
+        """网页端那份 JSON：字段显示值 + 网页自己那一页的配置 + 上一次动作结果
+
+        注意：8 张卡片 / 12 个按钮 / 页头第几页，全部来自「网页页」（wpw），
+        和 ESP32 屏幕那套 pages / live_page 完全无关。
+        """
+        v = dict(vals or self._vals or {})
+        wps = self.web_pages()
+        wpw = wpw or {"show": [], "btns": []}
+        wsh = list(wpw.get("show") or [])
+        wbt = [b for b in (wpw.get("btns") or []) if b.get("n")]
+        if self.source == "mock":
+            src = "演示数据"
+        elif d is None or (age or 0) > 3000:
+            src = "等待游戏"
+        else:
+            src = "游戏数据"
+        return {
+            "ok": 1 if d is not None else 0,
+            "age": age,
+            "stale": 1 if stale else 0,
+            "src": src,
+            "srcmsg": self.live_status or "",
+            "lock": 1 if self.chk_pin.isChecked() else 0,
+            "hz": int(self.sp_hz.value()),
+            "dwell": int(self.sp_dwell.value()),
+            # ESP32 屏幕那套（给桌面预览 / OLED 用，网页不再看这个）
+            "pages": [(p.get("name") or ("页%d" % (i + 1))) for i, p in enumerate(pages)],
+            "pg": {"i": idx, "n": len(pages), "name": live_page.get("name") or "",
+                   "why": studio.PG.get("why") or ""},
+            "v": v,
+            # 网页自己那套
+            "web": {"show": wsh, "btns": wbt,
+                    "i": int(widx), "n": len(wps),
+                    "name": wpw.get("name") or "",
+                    "why": str(wwhy or ""),
+                    "pages": [(p.get("name") or ("网页%d" % (i + 1)))
+                              for i, p in enumerate(wps)]},
+            "bs": dict((b.get("n"), sc_actions.state_of_x(b.get("n"), v)[0]) for b in wbt),
+            "bl": dict((b.get("n"), 1) for b in wbt
+                       if (sc_actions.state_of_x(b.get("n"), v)[1]
+                           or b.get("n") in self._pend)),
+            "act": self._act_res,
+        }
 
     # ---------------- 配置
     def save_cfg(self):
@@ -1283,9 +2478,25 @@ class App(QMainWindow):
         self._preview_key = None
         self._save_timer.start(500)
 
+    def _grp_glyph(self, item, opened):
+        """分类行的箭头跟着展开状态变（▾ 展开 / ▸ 收起）"""
+        if item is None or item.data(0, Qt.UserRole):
+            return
+        t = item.text(0)
+        if not t:
+            return
+        item.setText(0, ("▾" if opened else "▸") + t[1:])
+
+    def set_all_groups(self, opened):
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            it.setExpanded(bool(opened))
+
     def on_field_click(self, item, _col):
         key = item.data(0, Qt.UserRole)
         if not key:
+            if item is not None and item.childCount():     # 点分类行 = 展开/收起
+                item.setExpanded(not item.isExpanded())
             return
         # 点字段时焦点的输入框已经被树抢走了，只能靠"最后编辑过的那个框"来决定插到哪
         free = self.stack.currentIndex() == 1
@@ -1345,6 +2556,22 @@ class App(QMainWindow):
         self._rebuild()
 
     # ---------------- 宽度提示
+    def pin_this(self):
+        """把选中的这页钉到屏上（锁屏）"""
+        ps = self.pages()
+        if not (0 <= self.sel < len(ps)):
+            return
+        self.chk_pin.setChecked(True)
+        self._preview_key = None
+        self.status("已锁页：板子固定显示第 %d 页「%s」，点「自动」交回状态机"
+                    % (self.sel + 1, ps[self.sel].get("name") or "页"))
+
+    def unpin_now(self):
+        """取消锁屏，按切页条件自动跳"""
+        self.chk_pin.setChecked(False)
+        self._preview_key = None
+        self.status("自动切页：板子按切页条件自己跳（从上到下，先命中先显示）")
+
     def _w(self, s):
         vals = self._vals or {}
 
@@ -1436,6 +2663,55 @@ class App(QMainWindow):
 
         vals = studio.values(d)
         self._vals = vals
+
+        # 动作进行中的跟踪：真变到目标值就收工，超 30 秒也不再闪
+        if self._pend:
+            now_m = time.time()
+            for nm in list(self._pend.keys()):
+                p = self._pend[nm]
+                raw = sc_actions._norm(vals.get(p["f"]))
+                mid = bool(raw and "中" in raw
+                           and raw not in sc_actions._ON and raw not in sc_actions._OFF)
+                if p["want"] is None:
+                    done = raw != p["before"]
+                elif isinstance(p["want"], str):
+                    done = raw == p["want"]
+                else:
+                    done = sc_actions.state_of(nm, vals) == p["want"]
+                if (not done) and not p.get("warned") and (now_m - p["t"] > 3.0):
+                    p["warned"] = 1
+                    if self._act_res.get("n") == nm and self._act_res.get("ok"):
+                        self._act_res = dict(self._act_res, msg=str(self._act_res.get("msg") or "")
+                                             + "（3 秒了状态还没变：前置条件可能没满足）")
+                if (done and not mid) or (now_m - p["t"] > 30):
+                    self._pend.pop(nm, None)
+
+        # ---- 网页端：每 0.3 秒做一份快照（iPad 那边 400ms 拉一次），顺手收它发来的指令
+        if self.tabs.currentIndex() == 1 and self._actions_at != self._web_tab_at:
+            self._web_tab_at = self._actions_at
+            nac = len(sc_actions.merge(self._actions.get("actions") or []))
+            if nac != getattr(self, "_web_acts_n", -1):   # 清单条数变了才重铺，免得滚动位置乱跳
+                self._web_acts_n = nac
+                self.web_tab_refresh()
+        if self.web_srv is not None:
+            if time.monotonic() - self._web_t >= 0.3:
+                self._web_t = time.monotonic()
+                pin = self.chk_pin.isChecked()
+                wi = self.sel if pin else idx
+                wp = pages[wi] if 0 <= wi < len(pages) else live_page
+                widx, wwhy = self.web_live(d)          # 网页页按它自己的条件跳
+                self._wp_idx, self._wp_why = widx, wwhy
+                wps = self.web_pages()
+                wpw = wps[widx] if 0 <= widx < len(wps) else {"show": [], "btns": []}
+                self._web_state = self._web_payload(d, stale, age, pages, wi, wp, vals,
+                                                    wpw, widx, wwhy)
+            if self.source == "live":
+                self.actions_refresh()          # 动作清单 30 秒自己刷一次
+            for _c in webserve.take():
+                try:
+                    self.web_cmd(_c)
+                except Exception:      # noqa: BLE001  网页乱传参数不能打断 tick
+                    pass
         fvals = studio.values(d, full=True)      # 字段列表要全文，屏上仍用截断版
         fm = self.tree.fontMetrics()
         wmax = 0
@@ -1490,10 +2766,33 @@ class App(QMainWindow):
         super().closeEvent(ev)
 
 
+def _crash_log(exc, val, tb):
+    """任何没被接住的异常都写进 %TEMP%\\sc_crash.txt，方便查闪退原因"""
+    import traceback as _tb
+    import datetime as _dt
+    try:
+        import os as _os
+        p = _os.path.join(_os.environ.get("TEMP") or ".", "sc_crash.txt")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("==== %s\n" % _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            _tb.print_exception(exc, val, tb, file=f)
+    except Exception:      # noqa: BLE001
+        pass
+    _tb.print_exception(exc, val, tb)
+
+
 def main():
+    sys.excepthook = _crash_log
+    try:                   # 原生崩溃（段错误/访问违例）也会留一份栈
+        import faulthandler as _fh
+        _fh.enable(open(os.path.join(os.environ.get("TEMP") or ".", "sc_fatal.txt"), "a",
+                        encoding="utf-8"), all_threads=True)
+    except Exception:      # noqa: BLE001
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--mock", action="store_true", help="强制用演示数据启动")
     ap.add_argument("--live", action="store_true", help="启动就尝试连游戏")
+    ap.add_argument("--web", action="store_true", help="启动就把网页端也开起来（iPad 用）")
     a, _ = ap.parse_known_args()
 
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
@@ -1505,8 +2804,12 @@ def main():
     if os.path.exists(ico):
         app.setWindowIcon(QIcon(ico))
 
-    w = App(start_live=(a.live and not a.mock))
+    w = App(start_live=(not a.mock))
     w.show()
+    if a.web and not a.mock:
+        QTimer.singleShot(1500, lambda: w.do_live(auto=True))   # 网页端必须连真游戏，否则灯永远不动
+    if a.web:
+        QTimer.singleShot(800, lambda: w.btn_web.setChecked(True))
     return app.exec()
 
 

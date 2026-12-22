@@ -8,30 +8,30 @@
       "big": "{shield}",
       "unit": "%",
       "l1": "船体{hull}% 推进{boost}%",
-      "l2": "起落架{gear}  心率{hr}",
+      "l2": "武器{wpn} 舱门{doors_lock}",
       "cond": "hull_lt",
-      "thr": 25.0,
+      "thr": 80.0,
       "els": []
     },
     {
       "name": "量子",
       "title": "量子",
-      "big": "{qt_spool}",
-      "unit": "%",
+      "big": "{qt_dist}",
+      "unit": "",
       "l1": "校准{qt_calib}% 充能{qt_spool}%",
       "l2": "{qt_dest}",
-      "cond": "qt_any",
+      "cond": "qt_has_dest",
       "thr": 0.0,
       "els": []
     },
     {
-      "name": "系统",
-      "title": "系统",
-      "big": "{fps}",
-      "unit": "帧",
-      "l1": "帧率{fps} 延迟{ping}ms",
-      "l2": "心率{hr} 武器{wpn}",
-      "cond": "lag",
+      "name": "状态",
+      "title": "角色状态",
+      "big": "{hr}",
+      "unit": "心率",
+      "l1": "血量{hp}%  氧气{oxygen}%",
+      "l2": "饥{hunger}% 渴{thirst}% 温{body_temp}",
+      "cond": "loco_walk",
       "thr": 120.0,
       "els": []
     },
@@ -48,7 +48,7 @@
         {
           "t": "text",
           "x": 0,
-          "y": 12,
+          "y": 14,
           "size": 12,
           "s": "飞行"
         },
@@ -67,13 +67,18 @@
         {
           "t": "text",
           "x": 0,
-          "y": 44,
+          "y": 47,
           "size": 12,
-          "s": "起落架{gear} 高度{alt_km}km"
+          "s": "起落架{gear}",
+          "w": 60,
+          "h": 8,
+          "v": "",
+          "label": "",
+          "max": 100
         },
         {
           "t": "bar",
-          "x": 1,
+          "x": 2,
           "y": 52,
           "size": 12,
           "s": "氢",
@@ -148,45 +153,205 @@
           "label": ""
         }
       ]
-    },
-    {
-      "name": "新页",
-      "title": "新页",
-      "big": "{speed}",
-      "unit": "km/h",
-      "l1": "{ship_name}{h_fuel}{h_fuel}{h_fuel}{q_fuel}{q_fuel}{q_fuel}{h_fuel}{q_fuel}{h_fuel}{q_fuel}{q_fuel}{q_fuel}{q_fuel}{h_fuel}{q_fuel}{q_fuel}{heading}{vspeed}{alt_km}{speed_ms}{speed}{alt}{speed}{speed}{speed}{vspeed}{transform}{gear}{radar_alt}{alt}{vspeed}{alt}{hull}{mode_spool}{ship_name}{ship_maker}{ship_name}{ship_maker}{boost_out}{doors_lock}",
-      "l2": "",
-      "cond": "",
-      "thr": 0.0,
-      "els": [
-        {
-          "t": "bar",
-          "x": 0,
-          "y": 44,
-          "size": 12,
-          "s": "氢燃料：{shield}",
-          "w": 60,
-          "h": 8,
-          "v": "{shield}",
-          "max": 100,
-          "label": ""
-        },
-        {
-          "t": "bar",
-          "x": 68,
-          "y": 44,
-          "size": 12,
-          "s": "",
-          "w": 60,
-          "h": 8,
-          "v": "{shield}",
-          "max": 100,
-          "label": ""
-        }
-      ]
     }
   ],
   "passphrase": "maple-yarrow-avalon",
   "addr": "127.0.0.1:2942",
-  "port": "COM3"
+  "port": "COM3",
+  "web_port": 8021,
+  "web": {
+    "show": [
+      "hull",
+      "shield",
+      "h_fuel",
+      "q_fuel",
+      "ann_worst",
+      "ann_shld",
+      "ann_hit",
+      "ann_misl"
+    ],
+    "btns": [
+      {
+        "n": "v_toggle_landing_system",
+        "l": "起落架"
+      },
+      {
+        "n": "v_vtol_toggle",
+        "l": "VTOL"
+      },
+      {
+        "n": "v_power_toggle",
+        "l": "全船电力"
+      },
+      {
+        "n": "v_power_toggle_thrusters",
+        "l": "引擎"
+      },
+      {
+        "n": "v_power_toggle_weapons",
+        "l": "武器电源"
+      },
+      {
+        "n": "v_power_toggle_shields",
+        "l": "护盾电"
+      },
+      {
+        "n": "v_toggle_all_doors",
+        "l": "舱门"
+      },
+      {
+        "n": "v_toggle_all_doorlocks",
+        "l": "舱门锁"
+      },
+      {
+        "n": "v_lights",
+        "l": "灯光"
+      },
+      {
+        "n": "v_ifcs_vector_decoupling_toggle",
+        "l": "解耦"
+      },
+      {
+        "n": "v_invoke_ping",
+        "l": "扫描"
+      },
+      {
+        "n": "v_atc_request",
+        "l": "请求空管 ATC"
+      }
+    ],
+    "pages": [
+      {
+        "name": "航行",
+        "cond": "crew_pilot",
+        "thr": 0.0,
+        "show": [
+          "hull",
+          "shield",
+          "h_fuel",
+          "q_fuel",
+          "ann_worst",
+          "ann_shld",
+          "ann_hit",
+          "ann_misl"
+        ],
+        "btns": [
+          {
+            "n": "v_toggle_landing_system",
+            "l": "起落架"
+          },
+          {
+            "n": "v_vtol_toggle",
+            "l": "VTOL"
+          },
+          {
+            "n": "v_power_toggle",
+            "l": "全船电力"
+          },
+          {
+            "n": "v_power_toggle_thrusters",
+            "l": "引擎"
+          },
+          {
+            "n": "v_power_toggle_weapons",
+            "l": "武器电源"
+          },
+          {
+            "n": "v_power_toggle_shields",
+            "l": "护盾电"
+          },
+          {
+            "n": "v_toggle_all_doors",
+            "l": "舱门"
+          },
+          {
+            "n": "v_toggle_all_doorlocks",
+            "l": "舱门锁"
+          },
+          {
+            "n": "v_lights",
+            "l": "灯光"
+          },
+          {
+            "n": "v_ifcs_vector_decoupling_toggle",
+            "l": "解耦"
+          },
+          {
+            "n": "v_invoke_ping",
+            "l": "扫描"
+          },
+          {
+            "n": "v_atc_request",
+            "l": "请求空管 ATC"
+          }
+        ]
+      },
+      {
+        "name": "人物",
+        "cond": "",
+        "thr": 0.0,
+        "show": [
+          "body_temp",
+          "ext_temp",
+          "hr",
+          "radiation",
+          "hp",
+          "oxygen",
+          "hunger",
+          "thirst"
+        ],
+        "btns": [
+          {
+            "n": "mobiglas",
+            "l": "随身电脑 MobiGlas"
+          },
+          {
+            "n": "toggleEquipHelmet",
+            "l": "戴/摘头盔"
+          },
+          {
+            "n": "toggle_flashlight",
+            "l": "手电"
+          },
+          {
+            "n": "visor_wipe",
+            "l": "擦面罩"
+          },
+          {
+            "n": "pc_pit_inventory",
+            "l": "背包"
+          },
+          {
+            "n": "v_starmap",
+            "l": "星图"
+          },
+          {
+            "n": "v_weapon_pip_fade_toggle",
+            "l": "指示点淡出 开/关"
+          },
+          {
+            "n": "v_weapon_pip_prec_line_toggle",
+            "l": "精确瞄准线 开/关"
+          },
+          {
+            "n": "emote_salute",
+            "l": "表情：敬礼"
+          },
+          {
+            "n": "emote_laugh",
+            "l": "表情：大笑"
+          },
+          {
+            "n": "emote_point",
+            "l": "表情：指"
+          },
+          {
+            "n": "emote_agree",
+            "l": "表情：同意"
+          }
+        ]
+      }
+    ],
+    "pin": -1
+  }
 }

@@ -332,3 +332,48 @@ flags：`bit0` 在载具 · `bit1` 已着陆 · `bit2` 起落架放下 · `bit3`
 2. **第二块屏**：I2C 挂同地址要双总线或 TCA9548A 分线；更简单是换一块 SPI 的 ST7735 做 MFD，OLED 留作状态页。
 3. **触觉反馈**（DRV2605L + 马达，I2C 和屏幕共用总线）——用 `ffb_gunfire`/`ffb_shaker` 做包络。
 4. **无线版**：桥接改 UDP 广播，ESP32 走 WiFi，省一根线（延迟会从 ~1ms 变成 ~5–20ms）。
+
+## 网页端（iPad / 手机浏览器）
+
+手机/iPad 上不用装 App，浏览器打开就能看数据、摆自己的数据卡、按按钮操作游戏。
+
+```
+双击 dist\网页端-iPad.bat        # 或启动后点右上角「网页端」/ 命令行 --web
+# 窗口顶部显示：iPad 打开 http://192.168.x.x:8021/
+```
+
+| 能力 | 说明 |
+| --- | --- |
+| 数据卡 | 138 个字段里自选最多 8 个，卡片大小随屏幕横竖屏自动排 |
+| 动作按钮 | 从游戏「可触发动作清单」里自选最多 12 个，点一下回传给游戏（起落架、舱门、电力、武器组…） |
+| 编辑 | 页面右下角「编辑」→ 选数据 / 选按钮 →「完成」，配置存进 `ui_config.json` 的 `web` 段 |
+| 锁页 | 锁上后板子固定显示选中页；关掉恢复按玩家状态自动切 |
+
+**回传是怎么来的（不是只读）** —— 官方 `api.proto`：
+
+```proto
+service GameTelemetryService {
+  rpc TelemetryStream(TelemetryStreamRequest) returns (stream TelemetryStreamResponse) {}
+  rpc TriggerGameAction(TriggerGameActionRequest) returns (TriggerGameActionResponse) {}
+  rpc ListTriggerableActions(ListTriggerableActionsRequest) returns (ListTriggerableActionsResponse) {}
+}
+message TriggerGameActionRequest { string action_name = 1; optional uint32 hold_ms = 2; }
+message TriggerGameActionResponse { TriggerGameActionStatus status = 1; string message = 2; }
+```
+
+- 动作名是引擎里的稳定 id，**不能猜**：程序先调 `ListTriggerableActions` 拿当前可用的清单（带 `category`、`holdable`），编辑面板里直接列出来给你勾。
+- 点按钮 → `TriggerGameAction(action_name)` → 回执状态写回页面底部（OK / 未知动作 / 触发太频繁 / 游戏当前屏蔽…）。
+- 前提：电脑端点了「连接游戏」（口令要对），游戏里人得在座舱/能操作的状态，否则回执会是 `FILTERED`。
+
+**为什么单独写一套、而不是复用那个预览页：** iPad mini 1 是 iOS 9 Safari —— 没有 `fetch`、大半 ES6 不可用、不支持 CSS grid，GES2953 那个内嵌字体 + ES2020 的预览页会直接白屏。本实现全部 ES5 + 坐标由 JS 计算（不依赖 flex/grid），400ms 轮询、只改变化的文字，老 A5 也不卡。
+
+接口（调试用）：
+
+| 路径 | 说明 |
+| --- | --- |
+| `GET /` | 页面本体（`web/index.html`，17 KB，零外部依赖） |
+| `GET /api/state` | 约 2.9 KB：138 字段显示值 + 网页配置 + 锁页 + 上次动作回执 |
+| `GET /api/meta` | 字段清单（键/中文名/分组）+ 可触发动作 + 当前配置 |
+| `POST /api/act` | `{"a":"game","n":"动作名"}` / `{"a":"cfg","show":[...],"btns":[{"n":..,"l":..}]}` / `{"a":"pin","v":1}` / `{"a":"actlist"}` |
+
+第一次监听 8021 时 Windows 可能弹防火墙提示，需选「允许访问（专用网络）」。端口可用 `ui_config.json` 的 `web_port` 改。
