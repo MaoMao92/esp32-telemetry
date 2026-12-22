@@ -296,8 +296,10 @@ class Screen:
                 p.setFont(self.f_cn)
                 p.drawText(bw + 3, 36, txt["unit"])
             p.setClipping(False)
-        line(txt.get("l1"), 49, clip=(38, 52))
-        line(txt.get("l2"), 62, clip=(52, 64))
+        # 12 像素中文：字身正好 12 高（ascent=12, descent=0），裁剪框要按基线往上让够 12 行，
+        # 否则行1顶掉 1 行、行2顶掉 2 行，看着像两层字糊在一起
+        line(txt.get("l1"), 49, clip=(37, 50))
+        line(txt.get("l2"), 62, clip=(50, 64))
         p.end()
         return img
 
@@ -334,10 +336,13 @@ class Screen:
                         out[base + (xb << 3) + k] |= mask
         return bytes(out)
 
-    def pixmap(self, img, sel_rect=None):
+    def pixmap(self, img, sel_rect=None, k=1.0):
+        # k = 控件的 devicePixelRatio：高分屏（Windows 150%/200%）下整窗按 1.5 倍绘制，
+        # 如果还按 4 倍出图，Qt 会把这 512x256 的位图平滑放大，1 位点阵就被糊成一团。
+        # 所以按 4*k 整数倍出图、再把 devicePixelRatio 设成 k，逻辑尺寸仍然 512x256，屏上是逐点对齐的。
+        n = max(1, int(round(SCALE * float(k or 1.0))))
         mono = self.mono(img)
-        out = mono.scaled(OLED_W * SCALE, OLED_H * SCALE, Qt.IgnoreAspectRatio,
-                          Qt.FastTransformation)
+        out = mono.scaled(OLED_W * n, OLED_H * n, Qt.IgnoreAspectRatio, Qt.FastTransformation)
         if sel_rect:
             pm = QPixmap.fromImage(out)
             q = QPainter(pm)
@@ -347,11 +352,13 @@ class Screen:
             q.setPen(pen)
             x, y, w, h = sel_rect
             # 减 1 让虚线和元素边缘重合（drawRect 的 1px 笔正好落在边界像素上）
-            q.drawRect(x * SCALE, y * SCALE,
-                       max(2, w * SCALE) - 1, max(2, h * SCALE) - 1)
+            q.drawRect(x * n, y * n, max(2, w * n) - 1, max(2, h * n) - 1)
             q.end()
-            return pm
-        return QPixmap.fromImage(out)
+        else:
+            pm = QPixmap.fromImage(out)
+        if n != SCALE:
+            pm.setDevicePixelRatio(float(n) / SCALE)
+        return pm
 
 
 class OledView(QLabel):
@@ -672,7 +679,7 @@ class App(QMainWindow):
         self.lst_show.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.lst_show.itemChanged.connect(self.on_web_show_item)
         v1.addWidget(self.lst_show)
-        v1.addWidget(self._dim("全部 143 个字段（点分类标题展开 / 收起，勾上就加到这一页）"))
+        v1.addWidget(self._dim("全部 %d 个字段（点分类标题展开 / 收起，勾上就加到这一页）" % len(studio.FIELDS)))
         self.tree_pick = QTreeWidget()
         self.tree_pick.setColumnCount(1)
         self.tree_pick.setHeaderHidden(True)
@@ -2636,7 +2643,7 @@ class App(QMainWindow):
                     rect = hits[self.el_sel]
             else:
                 self.lbl_screen.set_hits([])
-            self.lbl_screen.setPixmap(self.screen.pixmap(img, rect))
+            self.lbl_screen.setPixmap(self.screen.pixmap(img, rect, self.lbl_screen.devicePixelRatioF()))
 
         # ---- 下发：锁屏就推选中的这页，否则推状态机判出来的那页
         send_page = edit_page if self.chk_pin.isChecked() else live_page

@@ -27,7 +27,7 @@ from urllib.parse import quote, parse_qs, urlparse
 
 import sc_actions                # 判「这个动作是开关还是一次性的」（sc_actions 不反向依赖，安全）
 
-LITE_VER = "9"   # 页面结构/样式版本：改了样式就把这个数加一，老页面会自动整页重载
+LITE_VER = "10"   # 页面结构/样式版本：改了样式就把这个数加一，老页面会自动整页重载
 
 _RE_NUM = re.compile(r"^[-\d.,\s%]+$")
 _RE_NUM2 = re.compile(r"^[-\d.,\s]+\s*[A-Za-z%\/]+$")
@@ -299,7 +299,7 @@ class _Handler(BaseHTTPRequestHandler):
         demo = ("演示" in src) or ("等待" in src)
         dot = "#00eebc" if (ok and not stale and not demo) else ("#ffc95b" if ok or stale else "#ff4649")
         if ok and demo:
-            conn = "%s · 灯不跟游戏走（%s）" % (src, st.get("srcmsg") or "没连上游戏")
+            conn = "演示数据"
         elif ok:
             conn = "%s · %s ms%s" % (src or "数据", age,
                                      (" · %sHz" % st.get("hz")) if st.get("hz") else "")
@@ -447,7 +447,7 @@ html,body{margin:0;background:#050810;color:#b0cfe5;
 .pg{position:absolute;right:12px;top:34px;font-size:12px;color:#ffc95b;white-space:nowrap;
   max-width:62%;overflow:hidden}
 .wrap{padding:4px}
-.card{float:left;width:23.5%;height:148px;margin:0.5%;border:1px solid #182534;
+.card{float:left;width:23.5%;height:148px;margin:0.75%;border:1px solid #182534;
   position:relative;overflow:hidden;background:#0a0f18;
   background-image:-webkit-linear-gradient(top,#0c141f 0%,#0a0f18 55%,#070c13 100%);
   background-image:linear-gradient(180deg,#0c141f 0%,#0a0f18 55%,#070c13 100%)}
@@ -514,7 +514,7 @@ html,body{margin:0;background:#050810;color:#b0cfe5;
 @-webkit-keyframes ab{0%{opacity:1}50%{opacity:.08}100%{opacity:1}}
 @keyframes ab{0%{opacity:1}50%{opacity:.08}100%{opacity:1}}
 .clr{clear:both;height:0;overflow:hidden}
-a.btn{float:left;width:23.5%;height:58px;margin:0.5%;background:#0d141e;border:1px solid #1b2a38;
+a.btn{float:left;width:23.5%;height:58px;margin:0.75%;background:#0d141e;border:1px solid #1b2a38;
   color:#cfe3ee;text-decoration:none;position:relative;overflow:hidden}
 a.btn span{position:absolute;left:12px;top:9px;right:26px;font-size:15px;white-space:nowrap;overflow:hidden}
 a.btn small{position:absolute;left:12px;bottom:7px;font-size:10px;letter-spacing:1px;color:#4d5868}
@@ -544,7 +544,7 @@ a.row.on s{color:#00eebc}
   text-decoration:none;color:#cfe3ee;font-size:15px;line-height:20px}
 .arow s{display:block;text-decoration:none;font-size:11px;color:#6f8298;letter-spacing:0;
   white-space:nowrap;overflow:hidden}
-.pad{height:56px}
+.pad{height:6px}
 /* 编辑页一行：↑ ↓ 名字 × （无嵌套链接，老 Safari 也点得动） */
 .er{position:relative;margin:5px 3px;padding:5px 44px 6px 84px;min-height:50px;
   background:#0a0f18;border:1px solid #1b2a38}
@@ -583,10 +583,10 @@ a.row.on s{color:#00eebc}
         # 卡片高度跟着屏幕走：宽屏（平板/电脑）下把剩下的纵向空间平分给卡片，页面下方不留空
         crows = max(1, (len(vw["cards"]) + 3) // 4)
         brows = (len(vw["btns"]) + 3) // 4
-        _calc = "(100vh - 118px - %dpx) / %d - 8px" % (brows * 66, crows)
+        _calc = "(100vh - 96px - %dpx) / %d - 8px" % (brows * 66, crows)
         h.append("</style>")        # 先关掉上面那段大样式，再单独来一段按屏高算的
         h.append("<style>@media (min-width:700px){.card{height:-webkit-calc(%s);"
-                 "height:calc(%s)}}</style>" % (_calc, _calc))
+                 "height:calc(%s)}html,body{overflow:hidden}}</style>" % (_calc, _calc))
         h.append("</head><body>")
         # 页头右边：只显示网页自己现在哪一页、为什么切过来（和 ESP 屏幕那套各管各的）
         h.append('<div class="hd"><b><i>◤</i> SC COCKPIT · 无脚本版</b>'
@@ -797,7 +797,7 @@ def _render(html):
     elif stale:
         conn, dot = "数据停了 %s ms · %s" % (age, src), "#ffc95b"
     elif demo:
-        conn, dot = "%s · 灯不跟游戏走（%s）" % (src, st.get("srcmsg") or "没连上游戏"), "#ffc95b"
+        conn, dot = "演示数据", "#ffc95b"
     else:
         conn, dot = "%s · %s ms%s" % (src or "数据", age, (" · %sHz" % hz) if hz else ""), "#00eebc"
 
